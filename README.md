@@ -18,9 +18,9 @@ Team: Yining Mao, Akshaya Ganesh, Emily Xue, Dora Li
 | AutoML | FLAML | Done |
 | Experiment tracking and model registry | MLflow | Done |
 | Experiments | MLflow, FLAML, Airflow | Done (split, duplicates, AutoML budget, threshold; `hotel_experiments` DAG) |
-| Data versioning | DVC | To do |
+| Data versioning | DVC | In progress |
 | Deployment | FastAPI + Docker | Done (Pydantic-validated `/predict`, loads the MLflow champion) |
-| Monitoring and drift detection | Evidently | To do |
+| Monitoring and drift detection | Evidently | In progress |
 
 ---
 
@@ -287,7 +287,7 @@ settings takes about 30 minutes (60 + 300 + 900 s, plus 4 × 300 s for the famil
 
 | Member | Contribution |
 |---|---|
-| **Yining Mao** | GitHub repo + CI, DVC setup, dataset loading/validation, cleaning pipeline, EDA, metric definition + baselines, Airflow DAG (data stage) |
+| **Yining Mao** | Project setup: GitHub repo, CI (GitHub Actions, Ruff, pytest) and the shared config; data loading and validation, cleaning (leakage columns including the parking-space leak found in the EDA, duplicates, missing values) and the train/test split; EDA (10 slide charts in a shared UChicago chart style) and an accuracy review of the cleaning and EDA; metric definition (ROC-AUC, F1, precision, recall, cost per booking) and baselines (dummy, logistic regression); training pipeline: FLAML AutoML over 5 algorithm families with 5-fold cross-validation, the final sklearn pipeline, test evaluation with charts, a quality gate and the MLflow Model Registry (`@champion`); the `hotel_cancellation_pipeline` Airflow DAG (9 tasks) and the Docker setup (Airflow + MLflow server); merging the team's work |
 | Akshaya Ganesh | _TBD_ |
 | Emily Xue | _TBD_ |
 | **Dora Li** | Deployment: FastAPI service with a Pydantic-validated `/predict` (plus batch, health, model info, model reload and a prediction log for monitoring), Docker image + compose service; shared feature engineering for training and serving; MLflow experiments (random vs time split, duplicates, AutoML budget, cost-tuned threshold) + the `hotel_experiments` Airflow DAG |

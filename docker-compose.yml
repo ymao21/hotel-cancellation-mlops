@@ -39,6 +39,10 @@ services:
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/project/dags
       AIRFLOW__CORE__DAG_DIR_LIST_INTERVAL: "30"
+      # The web UI gives up if it can't start within 120 s, which happens when the machine
+      # is busy (e.g. building images); allow 5 minutes and use 2 workers instead of 4.
+      AIRFLOW__WEBSERVER__WEB_SERVER_MASTER_TIMEOUT: "300"
+      AIRFLOW__WEBSERVER__WORKERS: "2"
       HOTEL_PROJECT_ROOT: /opt/airflow/project
       HOTEL_PYTHON: /opt/airflow/ml-venv/bin/python   # the project environment from the image
       MLFLOW_TRACKING_URI: http://mlflow:5000         # log runs + models to the mlflow service
