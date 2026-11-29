@@ -17,6 +17,7 @@ Team: Yining Mao, Akshaya Ganesh, Emily Xue, Dora Li
 | Pipeline orchestration | Apache Airflow | Done (data, AutoML, training, evaluation, registration) |
 | AutoML | FLAML | Done |
 | Experiment tracking and model registry | MLflow | Done |
+| Experiments | MLflow, FLAML, Airflow | Done (split, duplicates, AutoML budget, threshold; `hotel_experiments` DAG) |
 | Data versioning | DVC | To do |
 | Deployment | FastAPI + Docker | Done (Pydantic-validated `/predict`, loads the MLflow champion) |
 | Monitoring and drift detection | Evidently | To do |
@@ -286,7 +287,7 @@ settings takes about 30 minutes (60 + 300 + 900 s, plus 4 × 300 s for the famil
 | **Yining Mao** | GitHub repo + CI, DVC setup, dataset loading/validation, cleaning pipeline, EDA, metric definition + baselines, Airflow DAG (data stage) |
 | Akshaya Ganesh | _TBD_ |
 | Emily Xue | _TBD_ |
-| Dora Li | _TBD_ |
+| **Dora Li** | Deployment: FastAPI service with a Pydantic-validated `/predict` (plus batch, health, model info, model reload and a prediction log for monitoring), Docker image + compose service; shared feature engineering for training and serving; MLflow experiments (random vs time split, duplicates, AutoML budget, cost-tuned threshold) + the `hotel_experiments` Airflow DAG |
 
 ## Contributing
 
