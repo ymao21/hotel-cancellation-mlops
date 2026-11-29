@@ -17,8 +17,9 @@ Team: Yining Mao, Akshaya Ganesh, Emily Xue, Dora Li
 | Pipeline orchestration | Apache Airflow | Done (data, AutoML, training, evaluation, registration) |
 | AutoML | FLAML | Done |
 | Experiment tracking and model registry | MLflow | Done |
+| Experiments | MLflow, FLAML, Airflow | Done (split, duplicates, AutoML budget, threshold; `hotel_experiments` DAG) |
 | Data versioning | DVC | To do |
-| Deployment | FastAPI | To do |
+| Deployment | FastAPI + Docker | Done (Pydantic-validated `/predict`, loads the MLflow champion) |
 | Monitoring and drift detection | Evidently | To do |
 
 ---
@@ -29,6 +30,7 @@ Team: Yining Mao, Akshaya Ganesh, Emily Xue, Dora Li
 ├── config/config.yaml        # paths, target, leakage cols, split, features, metric, training
 ├── data/                     # raw + processed data (tracked by DVC, not Git)
 ├── dags/hotel_pipeline.py    # Airflow DAG: raw data -> registered model
+├── dags/hotel_experiments.py # Airflow DAG: MLflow experiments (manual trigger)
 ├── src/
 │   ├── config.py             # load config, resolve paths
 │   ├── data.py               # load -> validate -> clean -> split
@@ -38,14 +40,17 @@ Team: Yining Mao, Akshaya Ganesh, Emily Xue, Dora Li
 │   ├── baseline.py           # Dummy + Logistic Regression baselines
 │   ├── train.py              # FLAML AutoML search + final model, logged to MLflow
 │   ├── evaluate.py           # test-set evaluation, quality gate, MLflow Model Registry
+│   ├── experiments.py        # split / duplicates / budget / threshold experiments in MLflow
 │   ├── model_charts.py       # AutoML / model charts for the slides
 │   ├── plot_style.py         # shared chart style (UChicago colors)
 │   ├── labels.py             # plain-English names for columns, values, algorithms
-│   └── pipeline.py           # pipeline steps (used by the CLI and by Airflow)
+│   ├── pipeline.py           # pipeline steps (used by the CLI and by Airflow)
+│   └── api.py                # FastAPI service: /predict, /predict/batch, /health, /model
 ├── tests/                    # pytest on synthetic data (no Kaggle file needed)
 ├── reports/                  # generated: figures/, metrics/, *_summary.md, *_report.json
 ├── docker/airflow.Dockerfile # Airflow image + a separate environment for src/
-├── docker-compose.yml        # Airflow + MLflow server in Docker
+├── docker/api.Dockerfile     # FastAPI prediction service image
+├── docker-compose.yml        # Airflow + MLflow server + API in Docker
 └── .github/workflows/ci.yml  # Ruff + pytest on every push / PR
 ```
 
@@ -119,10 +124,67 @@ validate_raw_data → clean_data → split_train_test ─┬─ run_eda
 Each task runs `python -m src.pipeline --step <name>` in a separate Python environment
 inside the image, so the ML libraries never clash with Airflow's own packages. Runs logged
 from Docker go to the MLflow server (`mlflow_server/`); local runs go to `mlflow.db`.
-Stop everything with `docker compose down`. (Airflow is pinned to 2.10.5; the DAG also
-works on Airflow 3.)
+Stop everything with `docker compose down`. (Airflow is pinned to 2.10.5; the DAGs also
+work on Airflow 3.)
 
-## 5. Tests and linting
+A second DAG, **`hotel_experiments`**, runs the experiments in `src/experiments.py`
+(see [Experiments](#experiments-mlflow)). Trigger it by hand. It never touches the model
+registry, so it can't change the model being served.
+```
+validate_raw_data → exp_split → exp_duplicates → exp_threshold → exp_budget
+```
+The tasks run one at a time because each FLAML search uses every CPU core. To change the
+search time, use **Trigger DAG w/ config**, e.g. `{"time_budget": 60, "budgets": "60 300"}`.
+The defaults (`time_budget` 120 s, budgets 60/300/900 s) take about 40 minutes. Don't run it
+at the same time as the training DAG, for the same CPU reason.
+
+**Team rule:** runs whose numbers go on the slides are triggered from Airflow, so they all
+land in the same MLflow server. Use the `python -m ...` commands for quick checks while coding.
+
+## 5. Serve predictions (FastAPI)
+
+The API loads **`models:/hotel_cancel_model@champion`** from MLflow, so run the pipeline
+(or the Airflow DAG) first so that a model is registered.
+
+**Locally** (uses `mlflow.db` from section 3):
+```bash
+uvicorn src.api:app --reload --port 8000     # interactive docs: http://localhost:8000/docs
+```
+**In Docker** (uses the MLflow server from section 4):
+```bash
+docker compose up -d --build api
+curl -X POST localhost:8000/model/reload     # after Airflow registers a new champion
+```
+
+| Endpoint | What it does |
+|---|---|
+| `GET /health` | liveness + whether a model is loaded |
+| `GET /model` | model URI, registry version, decision threshold |
+| `POST /predict` | one booking → `cancel_probability`, `will_cancel`, `model_version` |
+| `POST /predict/batch` | `{"bookings": [...]}`, up to 1,000 |
+| `POST /model/reload` | re-load the champion without restarting |
+
+```bash
+curl -s -X POST localhost:8000/predict -H 'Content-Type: application/json' -d '{
+  "hotel": "City Hotel", "lead_time": 120, "arrival_date_year": 2017,
+  "arrival_date_month": "July", "arrival_date_week_number": 27, "arrival_date_day_of_month": 3,
+  "stays_in_weekend_nights": 1, "stays_in_week_nights": 3, "adults": 2,
+  "market_segment": "Online TA", "distribution_channel": "TA/TO", "reserved_room_type": "A",
+  "deposit_type": "No Deposit", "agent": 9, "customer_type": "Transient", "adr": 110.5,
+  "total_of_special_requests": 1}'
+# -> {"cancel_probability": <0-1>, "will_cancel": true/false, "threshold": 0.5, "model_version": "1"}
+```
+
+- **Validation (Pydantic):** the request takes the raw booking fields known *at booking time*.
+  Wrong types, out-of-range values, unknown categories, impossible dates, zero guests and
+  leakage columns such as `reservation_status` are rejected with **422**. If no model is
+  registered yet the API still starts and `/predict` returns **503**.
+- **No training/serving skew:** the API builds the model features with the same code as
+  cleaning (`src.data.engineer_features`: arrival weekday, total nights, total guests, ...).
+- **Prediction log:** with `PREDICTION_LOG` set (Docker: `logs/api/predictions.jsonl`), every
+  request and its prediction is appended as one JSON line, ready for Evidently drift reports.
+
+## 6. Tests and linting
 
 ```bash
 ruff check .          # lint (ruff check . --fix to auto-fix)
@@ -186,6 +248,36 @@ model = mlflow.pyfunc.load_model("models:/hotel_cancel_model@champion")
 p_cancel = model.predict(bookings_df)[:, 1]      # bookings_df: the feature columns of test.csv
 ```
 
+## Experiments (MLflow)
+
+`src/experiments.py` runs comparisons on top of the pipeline. Each variant is one run in the
+`hotel-cancellation` MLflow experiment, tagged `step=experiment`, `experiment=<name>` and
+`variant=<name>` (MLflow UI filter: `tags.step = 'experiment' and tags.experiment = 'split'`).
+Data is cleaned and split in memory, so `data/processed/`, the pipeline's metrics files and
+the Model Registry are not touched.
+
+| `--exp` | Variants | Question |
+|---|---|---|
+| `split` | `random` vs `time` (cutoff `split.time_cutoff`, 2017-04-01) | How much does a random split overstate performance on future bookings? |
+| `duplicates` | `drop` vs `keep` (`cleaning.drop_duplicates`) | How much do duplicates shared by train and test inflate the test score? Also reports ROC-AUC on test rows not seen in train. |
+| `budget` | `budget_sweep` (60/300/900 s, all families) + `estimator_family` (lrl1, rf, xgboost, lgbm one at a time) | What does more search time buy, and which family wins on its own? |
+| `threshold` | `config` (0.5), `cost_tuned`, `f1_tuned` | Which threshold minimises cost per booking (`metric.cost_false_negative` / `cost_false_positive`)? Chosen on a validation split of **train**; test only reports it. |
+
+```bash
+python -m src.experiments --exp split                    # uses training.automl.time_budget_s
+python -m src.experiments --exp duplicates --time-budget 120
+python -m src.experiments --exp budget --budgets 60 300 900 --families lrl1 rf xgboost lgbm
+python -m src.experiments --exp threshold
+python -m src.experiments --exp all --time-budget 60     # everything, quickly
+```
+From Airflow: trigger the `hotel_experiments` DAG (section 4); its runs go to the Docker MLflow
+server. Run locally, they go to `mlflow.db` unless you set
+`MLFLOW_TRACKING_URI=http://localhost:5001` with the Docker stack up.
+Results go to `reports/metrics/experiments/<exp>.json`, and `reports/experiments_summary.md`
+is rebuilt with one comparison table per experiment. The `budget` experiment at the default
+settings takes about 30 minutes (60 + 300 + 900 s, plus 4 × 300 s for the families); use
+`--time-budget` to shorten the per-family searches.
+
 ---
 
 ## Team contributions
@@ -195,7 +287,7 @@ p_cancel = model.predict(bookings_df)[:, 1]      # bookings_df: the feature colu
 | **Yining Mao** | GitHub repo + CI, DVC setup, dataset loading/validation, cleaning pipeline, EDA, metric definition + baselines, Airflow DAG (data stage) |
 | Akshaya Ganesh | _TBD_ |
 | Emily Xue | _TBD_ |
-| Dora Li | _TBD_ |
+| **Dora Li** | Deployment: FastAPI service with a Pydantic-validated `/predict` (plus batch, health, model info, model reload and a prediction log for monitoring), Docker image + compose service; shared feature engineering for training and serving; MLflow experiments (random vs time split, duplicates, AutoML budget, cost-tuned threshold) + the `hotel_experiments` Airflow DAG |
 
 ## Contributing
 

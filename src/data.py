@@ -90,6 +90,33 @@ def validate_raw(df: pd.DataFrame, target: str = "is_canceled") -> dict:
 # --------------------------------------------------------------------------- #
 # 3. Clean
 # --------------------------------------------------------------------------- #
+def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Add arrival_month_num, arrival_date, arrival_weekday, total_nights, total_guests.
+
+    Shared by cleaning (training) and the API (serving), so both compute the features the
+    same way. Rows with an invalid date get arrival_date = NaT; callers decide what to do.
+    """
+    df = df.copy()
+    month = df["arrival_date_month"]
+    df["arrival_month_num"] = (
+        month.map(MONTHS) if not pd.api.types.is_numeric_dtype(month) else month
+    )
+    df["arrival_date"] = pd.to_datetime(
+        pd.DataFrame(
+            {
+                "year": df["arrival_date_year"],
+                "month": df["arrival_month_num"],
+                "day": df["arrival_date_day_of_month"],
+            }
+        ),
+        errors="coerce",
+    )
+    df["arrival_weekday"] = df["arrival_date"].dt.day_name()
+    df["total_nights"] = df["stays_in_weekend_nights"] + df["stays_in_week_nights"]
+    df["total_guests"] = df["adults"] + df["children"] + df["babies"]
+    return df
+
+
 def clean(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, dict]:
     """Apply the cleaning plan. Returns (clean_df, report)."""
     c = cfg["cleaning"]
@@ -129,26 +156,9 @@ def clean(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, dict]:
 
     # 3.4 Types + engineered features
     df["children"] = df["children"].astype(int)
-    month = df["arrival_date_month"]
-    df["arrival_month_num"] = (
-        month.map(MONTHS) if not pd.api.types.is_numeric_dtype(month) else month
-    )
-    df = df[df["arrival_month_num"].notna()]
-    df["arrival_month_num"] = df["arrival_month_num"].astype(int)
-    df["arrival_date"] = pd.to_datetime(
-        pd.DataFrame(
-            {
-                "year": df["arrival_date_year"],
-                "month": df["arrival_month_num"],
-                "day": df["arrival_date_day_of_month"],
-            }
-        ),
-        errors="coerce",
-    )
+    df = engineer_features(df)
     df = df[df["arrival_date"].notna()]
-    df["arrival_weekday"] = df["arrival_date"].dt.day_name()
-    df["total_nights"] = df["stays_in_weekend_nights"] + df["stays_in_week_nights"]
-    df["total_guests"] = df["adults"] + df["children"] + df["babies"]
+    df["arrival_month_num"] = df["arrival_month_num"].astype(int)
     record("parse arrival date + engineer features")
 
     # 3.5 Duplicates. Done last, so rows that only became identical in 3.2
