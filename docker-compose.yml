@@ -1,6 +1,7 @@
 # Local MLOps stack for development and the demo:
 #   mlflow   tracking server + model registry   http://localhost:5001
 #   airflow  scheduler + web UI (standalone)    http://localhost:8080
+#   api      FastAPI prediction service         http://localhost:8000/docs
 #
 #   docker compose up -d --build      first time: builds the Airflow image (~5-10 min)
 #   docker compose exec airflow cat /opt/airflow/standalone_admin_password.txt
@@ -43,3 +44,21 @@ services:
       MLFLOW_TRACKING_URI: http://mlflow:5000         # log runs + models to the mlflow service
     volumes:
       - ./:/opt/airflow/project
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    image: hotel-api:latest
+    container_name: hotel-api
+    depends_on:
+      - mlflow
+    ports:
+      - "8000:8000"
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000          # load models:/hotel_cancel_model@champion
+      PREDICTION_LOG: /app/logs/predictions.jsonl      # requests + predictions, for monitoring
+    volumes:
+      - ./logs/api:/app/logs
+    # If no model is registered yet the API still starts (/health: model_loaded false).
+    # After the Airflow DAG registers one: curl -X POST localhost:8000/model/reload

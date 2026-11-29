@@ -1,4 +1,9 @@
-# The Airflow image only needs requirements.txt (the code is mounted at run time),
-# so send nothing else to the Docker build (keeps .venv, data and MLflow files out).
+# Send only what the images need to the Docker build (keeps .venv, data and MLflow files out).
+# Airflow image: requirements.txt (the code is mounted at run time).
+# API image: requirements + config/ + src/ (copied into the image).
 *
 !requirements.txt
+!requirements-api.txt
+!config/
+!src/
+**/__pycache__
