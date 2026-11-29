@@ -88,17 +88,26 @@ def search_progress_chart(trials: pd.DataFrame, chosen: str, path: Path) -> Path
         ax.set_ylim(max(0.5, lo - 0.25 * (hi - lo) - 0.005), hi + 0.15 * (hi - lo) + 0.005)
         ax.set_xlim(0, end * 1.01)
         ax.set_xlabel("Search time (minutes)" if minutes else "Search time (seconds)")
-        # Names at the line ends; the chosen one always, the others only where they fit.
+        # A dot + "name score" at every line end. Labels that would overlap are spread
+        # apart and joined to their dot by a thin leader line.
         span = ax.get_ylim()[1] - ax.get_ylim()[0]
-        placed = [y for y, est in ends if est == chosen]
-        for y, est in sorted(ends, key=lambda e: e[1] != chosen):
-            if est != chosen and any(abs(y - p) < 0.06 * span for p in placed):
-                continue
-            if est != chosen:
-                placed.append(y)
-            ax.annotate(algorithm_name(est), xy=(end, y), xytext=(8, 0), textcoords="offset points",
+        ends.sort(reverse=True)
+        label_y, prev = [], None
+        for y, _ in ends:
+            prev = y if prev is None else min(y, prev - 0.065 * span)
+            label_y.append(prev)
+        shift = max(0.0, ax.get_ylim()[0] + 0.02 * span - label_y[-1])  # keep inside the axes
+        for (y, est), ly in zip(ends, label_y, strict=True):
+            top = est == chosen
+            ax.plot(end, y, "o", ms=6.5, color=ps.MAROON if top else ps.MID_GRAY,
+                    mec=ps.WHITE, mew=1.5, zorder=5, clip_on=False)
+            ax.annotate(f"{algorithm_name(est)}  {y:.3f}", xy=(end, y),
+                        xytext=(24, ly + shift), textcoords=("offset points", "data"),
                         va="center", fontsize=11, annotation_clip=False,
-                        color=ps.BLACK if est == chosen else ps.GREYSTONE)
+                        color=ps.BLACK if top else ps.GREYSTONE,
+                        fontweight="bold" if top else "normal",
+                        arrowprops=dict(arrowstyle="-", color=ps.MID_GRAY, lw=0.8,
+                                        relpos=(0, 0.5), shrinkA=3, shrinkB=5))
         ps.header(
             fig,
             "How the AutoML search improved over time",

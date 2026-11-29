@@ -59,7 +59,7 @@ DPI = 200
 
 RC = {
     "font.family": "sans-serif",
-    "font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"],
+    "font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "Liberation Sans", "DejaVu Sans"],
     "font.size": LABEL_SIZE,
     "text.color": BLACK,
     "axes.facecolor": WHITE,

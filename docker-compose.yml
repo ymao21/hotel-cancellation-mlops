@@ -5,7 +5,7 @@
 #
 #   docker compose up -d --build      first time: builds the Airflow image (~5-10 min)
 #   docker compose exec airflow cat /opt/airflow/standalone_admin_password.txt
-#   docker compose down
+#   docker compose down               (add -v to also delete the MLflow runs and registry)
 # The repo is mounted into the Airflow container, so edits to dags/ and src/ show up
 # without rebuilding. Rebuild (--build) only after changing requirements.txt.
 # Host port 5001, not 5000: macOS uses port 5000 for AirPlay.
@@ -22,7 +22,7 @@ services:
     ports:
       - "5001:5000"
     volumes:
-      - ./mlflow_server:/mlflow   # runs, models and the registry survive restarts
+      - mlflow-data:/mlflow   # runs, models and the registry survive restarts
 
   airflow:
     build:
@@ -62,3 +62,7 @@ services:
       - ./logs/api:/app/logs
     # If no model is registered yet the API still starts (/health: model_loaded false).
     # After the Airflow DAG registers one: curl -X POST localhost:8000/model/reload
+
+volumes:
+  # Docker's recommended place for a database (the MLflow server's SQLite file).
+  mlflow-data:

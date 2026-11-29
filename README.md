@@ -123,7 +123,10 @@ validate_raw_data → clean_data → split_train_test ─┬─ run_eda
 ```
 Each task runs `python -m src.pipeline --step <name>` in a separate Python environment
 inside the image, so the ML libraries never clash with Airflow's own packages. Runs logged
-from Docker go to the MLflow server (`mlflow_server/`); local runs go to `mlflow.db`.
+from Docker go to the MLflow server (Docker volume `mlflow-data`); local runs go to
+`mlflow.db`.
+Keep the laptop awake and plugged in during a run: if it sleeps, Docker pauses but
+the 5-minute AutoML budget keeps counting, so the search gets far fewer trials.
 Stop everything with `docker compose down`. (Airflow is pinned to 2.10.5; the DAGs also
 work on Airflow 3.)
 

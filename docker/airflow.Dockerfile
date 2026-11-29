@@ -4,11 +4,15 @@
 FROM apache/airflow:2.10.5-python3.11
 
 USER root
-# LightGBM and XGBoost need the OpenMP runtime.
+# LightGBM and XGBoost need the OpenMP runtime. Liberation Sans (same letter widths as
+# Arial) keeps charts drawn in the container looking like the ones drawn on a Mac.
+# git lets MLflow and src/train.py record which commit trained each model.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 \
+    && apt-get install -y --no-install-recommends libgomp1 fonts-liberation git \
     && rm -rf /var/lib/apt/lists/*
 USER airflow
+# The repo is mounted from the host (another user id), so tell git it is safe to read.
+RUN git config --global --add safe.directory /opt/airflow/project
 
 COPY requirements.txt /tmp/requirements.txt
 # PIP_USER=false: the Airflow image installs with --user by default, which a venv refuses.
