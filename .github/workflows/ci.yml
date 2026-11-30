@@ -19,7 +19,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-api.txt ruff pytest httpx
+          pip install -r requirements-monitoring.txt ruff pytest httpx
 
       - name: Lint (Ruff)
         run: ruff check .

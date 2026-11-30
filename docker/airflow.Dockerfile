@@ -14,8 +14,10 @@ USER airflow
 # The repo is mounted from the host (another user id), so tell git it is safe to read.
 RUN git config --global --add safe.directory /opt/airflow/project
 
-COPY requirements.txt /tmp/requirements.txt
+COPY requirements.txt requirements-api.txt requirements-monitoring.txt /tmp/
+# requirements-monitoring.txt = training libraries + FastAPI (the monitor reuses the API
+# schema) + Evidently.
 # PIP_USER=false: the Airflow image installs with --user by default, which a venv refuses.
 RUN python -m venv /opt/airflow/ml-venv \
     && PIP_USER=false /opt/airflow/ml-venv/bin/pip install --no-cache-dir --upgrade pip \
-    && PIP_USER=false /opt/airflow/ml-venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+    && PIP_USER=false /opt/airflow/ml-venv/bin/pip install --no-cache-dir -r /tmp/requirements-monitoring.txt

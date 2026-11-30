@@ -39,3 +39,6 @@ venv/
 .vscode/*
 !.vscode/settings.json
 .idea/
+
+# Evidently HTML reports (about 5 MB each)
+reports/monitoring/*

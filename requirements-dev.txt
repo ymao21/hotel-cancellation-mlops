@@ -1,4 +1,4 @@
--r requirements-api.txt
+-r requirements-monitoring.txt
 # Data versioning, linting, testing
 dvc>=3.50
 ruff>=0.6
