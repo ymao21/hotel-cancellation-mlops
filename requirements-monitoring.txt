@@ -1,0 +1,5 @@
+# Drift monitoring (src/monitoring.py, hotel_monitoring DAG). Kept out of requirements-api.txt
+# so the prediction service image stays small. Evidently 0.7 changed its API
+# (Report/Dataset/DataDefinition, evidently.presets), so stay on 0.7.x.
+-r requirements-api.txt
+evidently>=0.7,<0.8

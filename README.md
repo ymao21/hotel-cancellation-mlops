@@ -20,7 +20,7 @@ Team: Yining Mao, Akshaya Ganesh, Emily Xue, Dora Li
 | Experiments | MLflow, FLAML, Airflow | Done (split, duplicates, AutoML budget, threshold; `hotel_experiments` DAG) |
 | Data versioning | DVC | In progress |
 | Deployment | FastAPI + Docker | Done (Pydantic-validated `/predict`, loads the MLflow champion) |
-| Monitoring and drift detection | Evidently | In progress |
+| Monitoring and drift detection | Evidently, Airflow, MLflow | Done (data, prediction and target drift, classification quality, 4 corrupted-batch scenarios, prediction-log check, `hotel_monitoring` DAG) |
 
 ---
 
@@ -31,6 +31,7 @@ Team: Yining Mao, Akshaya Ganesh, Emily Xue, Dora Li
 ├── data/                     # raw + processed data (tracked by DVC, not Git)
 ├── dags/hotel_pipeline.py    # Airflow DAG: raw data -> registered model
 ├── dags/hotel_experiments.py # Airflow DAG: MLflow experiments (manual trigger)
+├── dags/hotel_monitoring.py  # Airflow DAG: Evidently drift monitoring (manual trigger)
 ├── src/
 │   ├── config.py             # load config, resolve paths
 │   ├── data.py               # load -> validate -> clean -> split
@@ -45,7 +46,8 @@ Team: Yining Mao, Akshaya Ganesh, Emily Xue, Dora Li
 │   ├── plot_style.py         # shared chart style (UChicago colors)
 │   ├── labels.py             # plain-English names for columns, values, algorithms
 │   ├── pipeline.py           # pipeline steps (used by the CLI and by Airflow)
-│   └── api.py                # FastAPI service: /predict, /predict/batch, /health, /model
+│   ├── api.py                # FastAPI service: /predict, /predict/batch, /health, /model
+│   └── monitoring.py         # Evidently drift checks, corrupted-batch simulation, API replay
 ├── tests/                    # pytest on synthetic data (no Kaggle file needed)
 ├── reports/                  # generated: figures/, metrics/, *_summary.md, *_report.json
 ├── docker/airflow.Dockerfile # Airflow image + a separate environment for src/
@@ -187,7 +189,68 @@ curl -s -X POST localhost:8000/predict -H 'Content-Type: application/json' -d '{
 - **Prediction log:** with `PREDICTION_LOG` set (Docker: `logs/api/predictions.jsonl`), every
   request and its prediction is appended as one JSON line, ready for Evidently drift reports.
 
-## 6. Tests and linting
+## 6. Monitoring and drift detection (Evidently)
+
+```bash
+python -m src.monitoring                       # every simulated scenario, ~3 minutes
+python -m src.monitoring --scenario time unseen
+```
+Or trigger the **`hotel_monitoring`** DAG in Airflow (section 4). Each scenario compares a
+reference dataset with a current one, as the proposal planned (clean replay of later
+bookings, then corrupted batches):
+
+| `--scenario` | Reference | Current |
+|---|---|---|
+| `test` | train | test, unchanged: the control, should show no drift |
+| `time` | arrivals before 2017-04-01 | arrivals from 2017-04-01, clean (`monitoring.time_cutoff`) |
+| `out_of_range` | arrivals before 2017-04-01 | later arrivals, half with impossible lead times (600-1,600 days) and prices (800-8,000) |
+| `swapped` | arrivals before 2017-04-01 | later arrivals, half with `lead_time`<->`adr` and `market_segment`<->`distribution_channel` swapped |
+| `unseen` | arrivals before 2017-04-01 | later arrivals, half with a new category (`Metasearch`, room `Z`, country `XXX`, deposit `Prepaid`) |
+| `dropped` | arrivals before 2017-04-01 | later arrivals, half with one field left out (`children`, `meal`, `adr`, ...) |
+| `log` | arrivals before 2017-04-01 | the API prediction log: real requests (production check) |
+
+**Two layers of defence.** Corrupted bookings first go through the API's Pydantic schema
+(`src.api.Booking`), exactly as a live request would. What it rejects would get a 422.
+What gets through (a new market segment, a missing field that has a default, swapped values
+that are still in range) reaches the model, and only Evidently can catch it. For each
+corruption the report also compares the corrupted bookings with the same bookings clean,
+which isolates the columns the corruption changed from normal drift over time.
+
+Four checks run on every scenario that has the data for them:
+
+| Check | Column(s) | Evidently test | Alerts when |
+|---|---|---|---|
+| Data drift | the 29 model features | Wasserstein / Jensen-Shannon (K-S / chi-square under 1,000 rows) | half the features drift (`monitoring.drift_share`) |
+| Prediction drift | `cancel_probability` from the `@champion` | Wasserstein | the prediction distribution drifts |
+| Target drift | `is_canceled` | Z-test for two proportions | p < 0.05 **and** the cancel rate moves 2+ points (`min_target_rate_change`) |
+| Classification quality | labels vs predictions | `ClassificationPreset` (+ PR-AUC from `src.metrics`) | ROC-AUC falls 0.05+ below the champion's CV ROC-AUC (`max_roc_auc_drop`) |
+
+Classification quality is only scored on labelled data the champion **never trained on**.
+With the default random split that is only the `test` scenario. To measure how the model holds
+up on later bookings, train with the split from the proposal:
+```yaml
+split:
+  method: time
+  time_cutoff: "2017-04-01"   # same as monitoring.time_cutoff
+```
+Then the `time` scenario shows the drop (in our run: CV ROC-AUC 0.892 on pre-April bookings,
+0.788 on post-April ones, alert), along with target drift (cancel rate 25.3% -> 34.5%).
+
+Outputs: `reports/monitoring/drift_<scenario>.html` (Evidently drift report),
+`quality_<scenario>.html` (Evidently classification report, when scored),
+`reports/metrics/monitoring/<scenario>.json`, `reports/monitoring_summary.md` (one table for
+the slides) and an MLflow run per scenario (filter `tags.step = 'monitoring'`).
+
+**Live demo against the API** (section 5 running, `PREDICTION_LOG` set):
+```bash
+python -m src.monitoring replay --source time --n 1000            # clean post-April bookings
+python -m src.monitoring replay --source time --corrupt unseen    # prints 200 vs 422 counts
+python -m src.monitoring --scenario log                           # drift on what the API saw
+```
+In the `hotel_monitoring` DAG, an alert on the prediction log triggers
+`hotel_cancellation_pipeline` (retraining) when the run's `retrain_on_drift` param is true.
+
+## 7. Tests and linting
 
 ```bash
 ruff check .          # lint (ruff check . --fix to auto-fix)
@@ -288,7 +351,7 @@ settings takes about 30 minutes (60 + 300 + 900 s, plus 4 × 300 s for the famil
 | Member | Contribution |
 |---|---|
 | **Yining Mao** | Project setup: GitHub repo, CI (GitHub Actions, Ruff, pytest) and the shared config; data loading and validation, cleaning (leakage columns including the parking-space leak found in the EDA, duplicates, missing values) and the train/test split; EDA (10 slide charts in a shared UChicago chart style) and an accuracy review of the cleaning and EDA; metric definition (ROC-AUC, F1, precision, recall, cost per booking) and baselines (dummy, logistic regression); training pipeline: FLAML AutoML over 5 algorithm families with 5-fold cross-validation, the final sklearn pipeline, test evaluation with charts, a quality gate and the MLflow Model Registry (`@champion`); the `hotel_cancellation_pipeline` Airflow DAG (9 tasks) and the Docker setup (Airflow + MLflow server); merging the team's work |
-| Akshaya Ganesh | _TBD_ |
+| **Akshaya Ganesh** | Monitoring and drift detection: Evidently data, prediction and target drift plus classification quality, for a clean replay of later bookings and the four corrupted-batch scenarios from the proposal (out-of-range values, swapped columns, unseen categories, dropped fields), with a two-layer check (API schema, then Evidently) and a clean-vs-corrupted comparison that isolates each corruption; prediction drift and performance monitoring with the MLflow champion; a replay client that sends bookings to the live API; the prediction-log production check; the `hotel_monitoring` Airflow DAG with an optional retraining trigger; MLflow logging and tests |
 | Emily Xue | _TBD_ |
 | **Dora Li** | Deployment: FastAPI service with a Pydantic-validated `/predict` (plus batch, health, model info, model reload and a prediction log for monitoring), Docker image + compose service; shared feature engineering for training and serving; MLflow experiments (random vs time split, duplicates, AutoML budget, cost-tuned threshold) + the `hotel_experiments` Airflow DAG |
 

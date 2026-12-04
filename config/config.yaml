@@ -97,3 +97,15 @@ training:
     n_splits: 5                 # 5-fold cross-validation on the TRAIN set only
     # Algorithm families FLAML compares (FLAML codes, see src/labels.py)
     estimators: [lgbm, xgboost, rf, extra_tree, lrl1]
+
+monitoring:
+  # Evidently drift checks (src/monitoring.py, `hotel_monitoring` DAG).
+  prediction_log: logs/api/predictions.jsonl   # written by the API (PREDICTION_LOG)
+  time_cutoff: "2017-04-01" # reference = arrivals before, current = from (as split.time_cutoff)
+  max_roc_auc_drop: 0.05    # alert if ROC-AUC on new labelled data falls this far below CV
+  min_target_rate_change: 0.02  # target drift: Z-test p < 0.05 AND cancel rate moves 2+ points
+  drift_share: 0.5          # dataset drift if at least this share of features drift
+  num_method: null          # null = Evidently default (K-S, or Wasserstein if > 1000 rows);
+  cat_method: null          #   e.g. "psi" for the population stability index
+  min_rows: 100             # fewer current rows -> no verdict
+  corrupt_share: 0.5        # share of bookings corrupted in the corruption scenarios
