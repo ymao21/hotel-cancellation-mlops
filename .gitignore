@@ -1,8 +1,5 @@
 # --- Data: tracked by DVC, never by Git ---
-data/raw/*
-!data/raw/.gitkeep
-!data/raw/*.dvc
-!data/raw/.gitignore
+data/raw/*.csv
 data/processed/*
 
 # --- Generated outputs (re-created by the pipeline) ---
