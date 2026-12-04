@@ -18,7 +18,7 @@ Team: Yining Mao, Akshaya Ganesh, Emily Xue, Dora Li
 | AutoML | FLAML | Done |
 | Experiment tracking and model registry | MLflow | Done |
 | Experiments | MLflow, FLAML, Airflow | Done (split, duplicates, AutoML budget, threshold; `hotel_experiments` DAG) |
-| Data versioning | DVC | In progress |
+| Data versioning | DVC | Done (raw and processed data tracked; tags `data-raw`, `data-v1`, `data-v2`; see [Data versioning](#data-versioning-dvc)) |
 | Deployment | FastAPI + Docker | Done (Pydantic-validated `/predict`, loads the MLflow champion) |
 | Monitoring and drift detection | Evidently, Airflow, MLflow | Done (data, prediction and target drift, classification quality, 4 corrupted-batch scenarios, prediction-log check, `hotel_monitoring` DAG) |
 
@@ -80,7 +80,7 @@ In VS Code, open the folder, then **Cmd+Shift+P → "Python: Select Interpreter"
    ```bash
    dvc init
    dvc add data/raw/hotel_bookings.csv
-   git add data/raw/hotel_bookings.csv.dvc data/raw/.gitignore .dvc .dvcignore
+   git add data/raw/hotel_bookings.csv.dvc .dvc .dvcignore
    git commit -m "Track raw data with DVC"
    ```
    Teammates then run `dvc pull` (once a DVC remote is set, see `GITHUB_SETUP.md`),
@@ -344,6 +344,28 @@ is rebuilt with one comparison table per experiment. The `budget` experiment at 
 settings takes about 30 minutes (60 + 300 + 900 s, plus 4 × 300 s for the families); use
 `--time-budget` to shorten the per-family searches.
 
+## Data versioning (DVC)
+
+DVC tracks the data and Git tracks small pointer files, so any version can be restored into the same paths (`data/raw/` and `data/processed/`). Nothing is copied or renamed when switching versions.
+
+| Git tag | What it is | Clean rows | Train / test | Cancel rate | Logistic regression ROC-AUC |
+|---|---|---|---|---|---|
+| `data-raw` | The Kaggle file, untouched (119,390 rows, 32 columns) | n/a | n/a | 37.0% | n/a |
+| `data-v1` | Default: duplicates dropped, random 80/20 split | 85,786 | 68,628 / 17,158 | 27.6% | 0.8105 |
+| `data-v2` | Duplicates kept (`config/config_keep_duplicates.yaml`), random 80/20 split | 119,208 | 95,366 / 23,842 | 37.1% | 0.8734 |
+
+v2 scores higher only because identical bookings land in both train and test, which is why v1 is the default. Saved EDA summaries and baseline metrics for each version are in `reports/versioning/`. To rebuild v2: `python -m src.pipeline --config config/config_keep_duplicates.yaml --step clean --step split`.
+
+Switch versions:
+```bash
+git checkout data-v1                  # or data-v2, data-raw
+dvc checkout data/processed.dvc       # restore the processed data for that tag
+git checkout main && dvc checkout     # return to the latest version
+```
+On the tags, use `dvc checkout data/processed.dvc` and not a plain `dvc checkout`: the tags predate a `.gitignore` fix, and a plain checkout there deletes the raw CSV. On `main` a plain `dvc checkout` is safe.
+
+The `.gitignore` ignores only `data/raw/*.csv`. The earlier `data/raw/*` rule made DVC skip the raw file on checkout and push. No DVC remote is configured yet, so each teammate downloads the CSV from Kaggle and checks it with `md5 data/raw/hotel_bookings.csv` (expected `5bf588c5a949443e021fb7c847d31b27`).
+
 ---
 
 ## Team contributions
@@ -352,7 +374,7 @@ settings takes about 30 minutes (60 + 300 + 900 s, plus 4 × 300 s for the famil
 |---|---|
 | **Yining Mao** | Project setup: GitHub repo, CI (GitHub Actions, Ruff, pytest) and the shared config; data loading and validation, cleaning (leakage columns including the parking-space leak found in the EDA, duplicates, missing values) and the train/test split; EDA (10 slide charts in a shared UChicago chart style) and an accuracy review of the cleaning and EDA; metric definition (ROC-AUC, F1, precision, recall, cost per booking) and baselines (dummy, logistic regression); training pipeline: FLAML AutoML over 5 algorithm families with 5-fold cross-validation, the final sklearn pipeline, test evaluation with charts, a quality gate and the MLflow Model Registry (`@champion`); the `hotel_cancellation_pipeline` Airflow DAG (9 tasks) and the Docker setup (Airflow + MLflow server); merging the team's work |
 | **Akshaya Ganesh** | Monitoring and drift detection: Evidently data, prediction and target drift plus classification quality, for a clean replay of later bookings and the four corrupted-batch scenarios from the proposal (out-of-range values, swapped columns, unseen categories, dropped fields), with a two-layer check (API schema, then Evidently) and a clean-vs-corrupted comparison that isolates each corruption; prediction drift and performance monitoring with the MLflow champion; a replay client that sends bookings to the live API; the prediction-log production check; the `hotel_monitoring` Airflow DAG with an optional retraining trigger; MLflow logging and tests |
-| Emily Xue | _TBD_ |
+| **Emily Xue** | Data versioning: DVC tracking for the raw and processed data, tagged versions `data-raw`, `data-v1` (duplicates dropped) and `data-v2` (duplicates kept), a roll back and forward test between them with a baseline comparison, and a fix for a `.gitignore` rule that made DVC delete the raw file on checkout and skip it on push |
 | **Dora Li** | Deployment: FastAPI service with a Pydantic-validated `/predict` (plus batch, health, model info, model reload and a prediction log for monitoring), Docker image + compose service; shared feature engineering for training and serving; MLflow experiments (random vs time split, duplicates, AutoML budget, cost-tuned threshold) + the `hotel_experiments` Airflow DAG |
 
 ## Contributing
