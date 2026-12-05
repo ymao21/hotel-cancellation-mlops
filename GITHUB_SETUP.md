@@ -53,7 +53,7 @@ Do this after downloading the Kaggle CSV to `data/raw/hotel_bookings.csv`:
 ```bash
 dvc init
 dvc add data/raw/hotel_bookings.csv
-git add .dvc .dvcignore data/raw/hotel_bookings.csv.dvc data/raw/.gitignore
+git add .dvc .dvcignore data/raw/hotel_bookings.csv.dvc
 git commit -m "Track raw data with DVC"
 git push
 ```

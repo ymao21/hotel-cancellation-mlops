@@ -1,0 +1,34 @@
+{
+  "primary_metric": "roc_auc",
+  "evaluated_on": "test",
+  "models": {
+    "dummy_prior": {
+      "roc_auc": 0.5,
+      "pr_auc": 0.2763725375917939,
+      "f1": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.7236274624082061,
+      "threshold": 0.5,
+      "tn": 12416,
+      "fp": 0,
+      "fn": 4742,
+      "tp": 0,
+      "cost_per_booking": 27.63725375917939
+    },
+    "logistic_regression": {
+      "roc_auc": 0.8104838874045055,
+      "pr_auc": 0.6335796520777821,
+      "f1": 0.5101267476806481,
+      "precision": 0.6705599450360701,
+      "recall": 0.41164065795023197,
+      "accuracy": 0.7815013404825737,
+      "threshold": 0.5,
+      "tn": 11457,
+      "fp": 959,
+      "fn": 2790,
+      "tp": 1952,
+      "cost_per_booking": 24.64448070870731
+    }
+  }
+}

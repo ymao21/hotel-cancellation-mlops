@@ -26,6 +26,7 @@ import mlflow
 import mlflow.sklearn
 import numpy as np
 import pandas as pd
+import yaml
 from mlflow.models import infer_signature
 from sklearn.base import clone
 from sklearn.pipeline import Pipeline
@@ -84,20 +85,47 @@ def setup_mlflow(cfg: dict) -> str:
     return uri
 
 
+POINTER = "data/processed.dvc"  # DVC pointer file for the processed data
+
+
+def _git(*args: str) -> str | None:
+    """Output of a git command in the project root, or None if git/the repo is unavailable."""
+    try:
+        return subprocess.run(
+            ["git", *args], cwd=PROJECT_ROOT, capture_output=True,
+            text=True, check=True, timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None  # not a git checkout (e.g. some containers)
+
+
+def _dvc_md5(text: str) -> str | None:
+    """md5 recorded in the text of a .dvc pointer file."""
+    try:
+        return yaml.safe_load(text)["outs"][0]["md5"]
+    except (KeyError, IndexError, TypeError, yaml.YAMLError):
+        return None
+
+
 def data_fingerprint(cfg: dict) -> dict:
-    """md5 of the train/test files + git commit, so every run is tied to its data and code."""
+    """md5 of train/test + git commit + DVC data version, so every run is tied to its data."""
     out = {}
     for key in ("train", "test"):
         path = resolve_path(cfg, key)
         if path.exists():
             out[f"{key}_md5"] = hashlib.md5(path.read_bytes()).hexdigest()
-    try:
-        out["git_commit"] = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"], cwd=PROJECT_ROOT, capture_output=True,
-            text=True, check=True, timeout=10,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass  # not a git checkout (e.g. some containers)
+    commit = _git("rev-parse", "--short", "HEAD")
+    if commit:
+        out["git_commit"] = commit
+    pointer = PROJECT_ROOT / POINTER
+    md5 = _dvc_md5(pointer.read_text()) if pointer.exists() else None
+    if md5:
+        out["dvc_processed_md5"] = md5
+        # Name the version: the data-v* tag whose pointer file holds this same hash.
+        for tag in (_git("tag", "-l", "data-v*") or "").split():
+            if _dvc_md5(_git("show", f"{tag}:{POINTER}") or "") == md5:
+                out["data_version"] = tag
+                break
     return out
 
 
