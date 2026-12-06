@@ -207,6 +207,7 @@ bookings, then corrupted batches):
 | `swapped` | arrivals before 2017-04-01 | later arrivals, half with `lead_time`<->`adr` and `market_segment`<->`distribution_channel` swapped |
 | `unseen` | arrivals before 2017-04-01 | later arrivals, half with a new category (`Metasearch`, room `Z`, country `XXX`, deposit `Prepaid`) |
 | `dropped` | arrivals before 2017-04-01 | later arrivals, half with one field left out (`children`, `meal`, `adr`, ...) |
+| `random_values` | arrivals before 2017-04-01 | later arrivals, half with random (valid) `lead_time` and `adr` |
 | `log` | arrivals before 2017-04-01 | the API prediction log: real requests (production check) |
 
 **Two layers of defence.** Corrupted bookings first go through the API's Pydantic schema
@@ -240,6 +241,31 @@ Outputs: `reports/monitoring/drift_<scenario>.html` (Evidently drift report),
 `quality_<scenario>.html` (Evidently classification report, when scored),
 `reports/metrics/monitoring/<scenario>.json`, `reports/monitoring_summary.md` (one table for
 the slides) and an MLflow run per scenario (filter `tags.step = 'monitoring'`).
+
+**Validation through the deployed API** (the API from section 5 running with a champion):
+```bash
+python -m src.monitoring validate                          # clean test set (baseline check)
+python -m src.monitoring validate --corrupt random_values  # random lead_time + adr
+python -m src.monitoring validate --corrupt swapped        # lead_time<->adr, segment<->channel
+```
+Each sends the whole test set to `/predict/batch` (a batch the schema rejects is resent one
+booking at a time), scores the **API's own predictions** against the true outcomes, and
+compares them with the baseline: the evaluate step's test metrics in
+`reports/metrics/model_metrics.json`. It also checks that the API serves exactly the
+registered champion, and runs drift against the training data. Results go to
+`reports/metrics/monitoring/validate_*.json`, the summary table, MLflow and the dashboard.
+From the Docker stack, point it at the containers:
+`MLFLOW_TRACKING_URI=http://localhost:5001 python -m src.monitoring validate`. The
+`hotel_monitoring` DAG runs all three as `validate_api_*` tasks.
+
+**Dashboard (Evidently UI).** Every monitoring and validation run is added to a local
+Evidently workspace, `monitoring_workspace/`, with two projects: *deployed API* (ROC-AUC and
+drift-score counters per scenario, plus trends) and *drift simulation*. To view it:
+```bash
+python -m src.monitoring dashboard          # creates the projects and panels (--reset: afresh)
+evidently ui --workspace monitoring_workspace --port 8001
+```
+then open http://localhost:8001.
 
 **Live demo against the API** (section 5 running, `PREDICTION_LOG` set):
 ```bash

@@ -39,3 +39,6 @@ venv/
 
 # Evidently HTML reports (about 5 MB each)
 reports/monitoring/*
+
+# Evidently dashboard workspace (rebuilt by the monitoring runs)
+monitoring_workspace/

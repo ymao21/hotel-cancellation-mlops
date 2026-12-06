@@ -1,14 +1,19 @@
 """Airflow DAG: drift monitoring with Evidently (src/monitoring.py).
 
 monitor_test_control -> monitor_2017_replay -> monitor_out_of_range -> monitor_swapped_columns
-  -> monitor_unseen_categories -> monitor_dropped_fields -> monitor_prediction_log
-  -> check_production_drift -> trigger_retraining   (only if retrain_on_drift is on)
+  -> monitor_unseen_categories -> monitor_dropped_fields -> monitor_random_values
+  -> monitor_prediction_log -> validate_api_clean -> validate_api_random_values
+  -> validate_api_swapped -> check_production_drift -> trigger_retraining
+                                                       (only if retrain_on_drift is on)
 
 The first six tasks are the drift simulation from the proposal: a clean replay of
 post-April 2017 bookings, then the four kinds of corrupted batch. `monitor_prediction_log`
 is the production check: the API's log of real requests against the training-period data.
-If that check raises an alert and the `retrain_on_drift` param is true, the training DAG
-is triggered.
+The three validate_api tasks send the test set (clean, then with random lead_time and adr,
+then with swapped columns) through the deployed API and score the API's own predictions
+against the baseline; they need the api service running with a champion loaded.
+If the prediction-log check raises an alert and the `retrain_on_drift` param is true, the
+training DAG is triggered.
 
 Every task writes reports/monitoring/drift_<scenario>.html, a JSON verdict in
 reports/metrics/monitoring/, rebuilds reports/monitoring_summary.md and logs an MLflow run
@@ -41,6 +46,7 @@ except ImportError:  # Airflow 2.x
 # Docker sets both (see docker-compose.yml). Elsewhere: this repo and the current Python.
 PROJECT_ROOT = os.environ.get("HOTEL_PROJECT_ROOT", str(Path(__file__).resolve().parents[1]))
 PYTHON = os.environ.get("HOTEL_PYTHON", sys.executable)
+API_URL = os.environ.get("HOTEL_API_URL", "http://localhost:8000")  # Docker: http://api:8000
 
 SCENARIOS = [  # (task id, scenario)
     ("monitor_test_control", "test"),
@@ -49,13 +55,27 @@ SCENARIOS = [  # (task id, scenario)
     ("monitor_swapped_columns", "swapped"),
     ("monitor_unseen_categories", "unseen"),
     ("monitor_dropped_fields", "dropped"),
+    ("monitor_random_values", "random_values"),
     ("monitor_prediction_log", "log"),
+]
+VALIDATIONS = [  # (task id, corruption or None): the test set through the deployed API
+    ("validate_api_clean", None),
+    ("validate_api_random_values", "random_values"),
+    ("validate_api_swapped", "swapped"),
 ]
 
 
 def monitor(task_id: str, scenario: str) -> BashOperator:
     command = (f"cd {shlex.quote(PROJECT_ROOT)} && "
                f"{shlex.quote(PYTHON)} -m src.monitoring --scenario {scenario}")
+    return BashOperator(task_id=task_id, bash_command=command,
+                        execution_timeout=timedelta(minutes=20))
+
+
+def validate_api(task_id: str, corruption: str | None) -> BashOperator:
+    extra = f" --corrupt {corruption}" if corruption else ""
+    command = (f"cd {shlex.quote(PROJECT_ROOT)} && {shlex.quote(PYTHON)} -m src.monitoring "
+               f"validate --url {shlex.quote(API_URL)}{extra}")
     return BashOperator(task_id=task_id, bash_command=command,
                         execution_timeout=timedelta(minutes=20))
 
@@ -88,9 +108,11 @@ with DAG(
     tags=["mlops", "hotel", "monitoring", "evidently"],
 ) as dag:
     tasks = [monitor(task_id, scenario) for task_id, scenario in SCENARIOS]
+    tasks += [validate_api(task_id, corruption) for task_id, corruption in VALIDATIONS]
     check = ShortCircuitOperator(
         task_id="check_production_drift",
         python_callable=production_alert,
+        trigger_rule="all_done",  # still check the log if the API was down for validation
     )
     retrain = TriggerDagRunOperator(task_id="trigger_retraining",
                                     trigger_dag_id="hotel_cancellation_pipeline")
