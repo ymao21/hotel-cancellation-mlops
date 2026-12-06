@@ -6,6 +6,7 @@ All on synthetic data (no Kaggle file, no trained model), so they run in GitHub 
 from __future__ import annotations
 
 import json
+from collections import Counter
 
 import numpy as np
 import pandas as pd
@@ -14,13 +15,17 @@ import pytest
 from src.api import Booking
 from src.config import load_config
 from src.monitoring import (
+    API_PROJECT,
     PREDICTION_COL,
+    SIM_PROJECT,
     _drifted,
     corrupt,
     load_prediction_log,
     monitor,
     run_drift,
+    setup_dashboard,
     to_api_payload,
+    validate,
     validate_bookings,
     write_summary,
 )
@@ -226,3 +231,93 @@ def test_prediction_log_is_read_with_the_api_features(cfg, tmp_path):
     assert len(X) == 3
     assert {"total_nights", "has_agent", "arrival_weekday", PREDICTION_COL} <= set(X.columns)
     assert X.loc[0, "total_nights"] == 4 and set(X["model_version"]) == {"3"}
+
+
+# --------------------------------------------------------------------------- #
+# Validation through the deployed API, and the dashboard
+# --------------------------------------------------------------------------- #
+def test_random_values_change_two_features_and_pass_the_schema(cfg):
+    p = _payload(200)
+    out = corrupt(p, "random_values", 1.0)
+    X, counts = validate_bookings(out, cfg)
+    assert counts["rejected"] == 0                      # valid values: the model must cope
+    assert sum(a["lead_time"] != b["lead_time"] for a, b in zip(p, out, strict=True)) > 150
+    assert sum(a["adr"] != b["adr"] for a, b in zip(p, out, strict=True)) > 150
+    assert X["lead_time"].between(0, 737).all() and X["adr"].between(0, 510).all()
+
+
+def _fake_api(monkeypatch):
+    """Stand-in for the running API: schema check, then P(cancel) from lead time."""
+    from pydantic import ValidationError
+
+    def fake(url, payload, batch_size=500):
+        probs, codes = [], Counter()
+        for b in payload:
+            try:
+                Booking(**b)
+            except ValidationError:
+                probs.append(None)
+                codes[422] += 1
+                continue
+            probs.append(min(b["lead_time"] / 400, 1.0))
+            codes[200] += 1
+        return probs, codes
+
+    monkeypatch.setattr("src.monitoring.api_predict", fake)
+
+
+def test_validate_clean_and_changed_test_data(project, monkeypatch):
+    root, pcfg = project
+    _fake_api(monkeypatch)
+    (root / "reports/metrics").mkdir(parents=True, exist_ok=True)
+    (root / "reports/metrics/model_metrics.json").write_text(json.dumps(
+        {"test": {"roc_auc": 0.9, "pr_auc": 0.8, "recall": 0.6, "precision": 0.7, "f1": 0.65}}))
+
+    clean = validate(pcfg, None, use_model=False, log_mlflow=False)
+    assert clean["status"] == "ok" and clean["rejected"] == 0
+    assert clean["accepted"] == clean["sent"] and clean["baseline"]["roc_auc"] == 0.9
+    assert {"roc_auc", "pr_auc", "recall"} <= set(clean["api_performance"])
+    assert "lead_time" not in clean["drifted_columns"]
+
+    changed = validate(pcfg, "random_values", use_model=False, log_mlflow=False)
+    assert changed["status"] == "ok" and changed["changed_columns"] == ["lead_time", "adr"]
+    assert set(changed["changed_columns_flagged"]) == {"lead_time", "adr"} and changed["alert"]
+    assert (root / "reports/metrics/monitoring/validate_random_values.json").exists()
+    assert (root / "reports/monitoring/quality_validate_random_values.html").exists()
+    summary = write_summary(pcfg).read_text()
+    assert "through the deployed API" in summary and "lead_time, adr" in summary
+
+
+def test_api_predict_resends_a_rejected_batch_one_by_one(monkeypatch):
+    from src import monitoring
+
+    calls = []
+
+    def fake_post(url, body):
+        calls.append(url)
+        if url.endswith("/batch"):
+            return 422, None
+        ok = body["lead_time"] < 1000
+        return (200, {"cancel_probability": 0.3}) if ok else (422, None)
+
+    monkeypatch.setattr(monitoring, "_post_json", fake_post)
+    p = [dict(EXAMPLE, lead_time=10), dict(EXAMPLE, lead_time=5000), dict(EXAMPLE, lead_time=20)]
+    probs, codes = monitoring.api_predict("http://api", p)
+    assert probs == [0.3, None, 0.3] and codes == Counter({200: 2, 422: 1})
+    assert sum(u.endswith("/batch") for u in calls) == 1
+
+
+def test_dashboard_projects_and_runs(project):
+    root, pcfg = project
+    path = setup_dashboard(pcfg)
+    assert path == root / "monitoring_workspace"
+    monitor(pcfg, "test", use_model=False, log_mlflow=False)   # adds a run to the simulation
+    from evidently.ui.workspace import Workspace
+
+    ws = Workspace.create(str(path))
+    names = sorted(p.name for p in ws.list_projects())
+    assert names == sorted([API_PROJECT, SIM_PROJECT])
+    sim = ws.search_project(SIM_PROJECT)[0]
+    assert len(ws.list_runs(sim.id)) == 1
+    setup_dashboard(pcfg)                                       # idempotent: still two projects
+    assert len(Workspace.create(str(path)).list_projects()) == 2

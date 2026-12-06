@@ -109,3 +109,6 @@ monitoring:
   cat_method: null          #   e.g. "psi" for the population stability index
   min_rows: 100             # fewer current rows -> no verdict
   corrupt_share: 0.5        # share of bookings corrupted in the corruption scenarios
+  validate_share: 1.0       # validate command: share of test bookings changed
+  dashboard: true           # add every run to the Evidently dashboard workspace
+  workspace: monitoring_workspace   # served by: evidently ui --workspace monitoring_workspace

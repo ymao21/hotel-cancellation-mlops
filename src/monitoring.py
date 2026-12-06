@@ -13,7 +13,13 @@ categories, dropped fields). Every scenario compares a *reference* dataset with 
                     market_segment<->distribution_channel swapped
     unseen          current = later bookings with categories the model never saw
     dropped         current = later bookings with a field left out
+    random_values   current = later bookings with random (valid) lead_time and adr
     log             current = the API prediction log (PREDICTION_LOG): the production check
+
+Validation through the deployed API (`validate` command): the test set, clean or with 2+
+features changed, is sent to the running API; metrics come from the API's own predictions and
+are compared with the baseline (the evaluate step's test metrics), with drift checked against
+the training data. Every run is also added to a local Evidently dashboard (`dashboard` command).
 
 Corrupted bookings go through two layers, the same as in production:
     1. the API's Pydantic schema (src.api.Booking) rejects what it can (422 in the API);
@@ -42,6 +48,9 @@ Run from the project root (after `python -m src.pipeline`):
     python -m src.monitoring replay --source time --n 1000           # live demo: fill the
     python -m src.monitoring replay --source time --corrupt unseen   #   API prediction log
     python -m src.monitoring --scenario log
+    python -m src.monitoring validate                            # clean test set via the API
+    python -m src.monitoring validate --corrupt random_values    # changed test set via the API
+    python -m src.monitoring dashboard                           # then: evidently ui ...
 """
 
 from __future__ import annotations
@@ -64,7 +73,7 @@ from src.features import get_feature_lists
 
 logger = logging.getLogger(__name__)
 
-CORRUPTIONS = ["out_of_range", "swapped", "unseen", "dropped"]
+CORRUPTIONS = ["out_of_range", "swapped", "unseen", "dropped", "random_values"]
 SCENARIOS = ["test", "time", *CORRUPTIONS, "log"]
 PREDICTION_COL = "cancel_probability"
 
@@ -84,6 +93,9 @@ def monitoring_config(cfg: dict) -> dict:
     m.setdefault("corrupt_share", 0.5)
     m.setdefault("max_roc_auc_drop", 0.05)        # alert if ROC-AUC falls this far below CV
     m.setdefault("min_target_rate_change", 0.02)  # target drift needs a 2-point rate change
+    m.setdefault("validate_share", 1.0)           # validate: change every test booking
+    m.setdefault("dashboard", True)               # add every run to the Evidently dashboard
+    m.setdefault("workspace", "monitoring_workspace")
     return m
 
 
@@ -141,7 +153,7 @@ def validate_bookings(payload: list[dict], cfg: dict) -> tuple[pd.DataFrame, dic
 # Corruptions (proposal: "corrupted batches")
 # --------------------------------------------------------------------------- #
 def corrupt(payload: list[dict], kind: str, share: float, seed: int = 0) -> list[dict]:
-    """Corrupt `share` of the bookings in one of the four ways from the proposal."""
+    """Corrupt `share` of the bookings: the four ways from the proposal, or random values."""
     if kind not in CORRUPTIONS:
         raise ValueError(f"Unknown corruption {kind!r}, choose from {CORRUPTIONS}")
     rng = np.random.default_rng(seed)
@@ -163,9 +175,12 @@ def corrupt(payload: list[dict], kind: str, share: float, seed: int = 0) -> list
                                 ("country", "XXX"), ("deposit_type", "Prepaid")][
                     rng.integers(4)]
                 b[field] = value
-            else:  # dropped: some fields have defaults in the API, some are required
+            elif kind == "dropped":  # some fields have defaults in the API, some are required
                 b.pop(["children", "meal", "total_of_special_requests", "adr",
                        "deposit_type"][rng.integers(5)], None)
+            else:  # random_values: plausible, schema-valid numbers that carry no information
+                b["lead_time"] = int(rng.integers(0, 738))       # training range: 0-737 days
+                b["adr"] = round(float(rng.uniform(0, 510)), 2)  # training range: about 0-510
         out.append(b)
     return out
 
@@ -296,7 +311,7 @@ def _strength(c: dict) -> float:
 
 
 def run_drift(ref: pd.DataFrame, cur: pd.DataFrame, cfg: dict,
-              html_path: Path | None = None) -> dict:
+              html_path: Path | None = None, scenario: str | None = None) -> dict:
     """Evidently DataDriftPreset on the model features, plus the prediction (prediction drift)
     and the target (target drift) when both datasets have them."""
     from evidently import DataDefinition, Dataset, Report
@@ -318,13 +333,16 @@ def run_drift(ref: pd.DataFrame, cur: pd.DataFrame, cfg: dict,
     per_column = {target: "z"} if target in cat else None
     result = Report([DataDriftPreset(drift_share=m["drift_share"], num_method=m["num_method"],
                                      cat_method=m["cat_method"],
-                                     per_column_method=per_column)]).run(
+                                     per_column_method=per_column)],
+                    tags=[scenario] if scenario else None).run(
         Dataset.from_pandas(cur[cols].copy(), data_definition=definition),
         Dataset.from_pandas(ref[cols].copy(), data_definition=definition),
     )
     if html_path is not None:
         html_path.parent.mkdir(parents=True, exist_ok=True)
         result.save_html(str(html_path))
+    if scenario:
+        save_to_dashboard(cfg, result, scenario)
 
     columns = []
     for metric in result.dict()["metrics"]:
@@ -369,7 +387,8 @@ def champion_cv_roc_auc(cfg: dict) -> float | None:
         return None
 
 
-def run_quality(cur: pd.DataFrame, cfg: dict, html_path: Path | None = None) -> dict:
+def run_quality(cur: pd.DataFrame, cfg: dict, html_path: Path | None = None,
+                scenario: str | None = None) -> dict:
     """Evidently ClassificationPreset on labelled current data (classification quality).
 
     PR-AUC (the proposal's primary metric) is not in the preset, so it comes from the
@@ -387,11 +406,14 @@ def run_quality(cur: pd.DataFrame, cfg: dict, html_path: Path | None = None) -> 
         numerical_columns=[PREDICTION_COL], categorical_columns=[target],
         classification=[BinaryClassification(target=target, prediction_probas=PREDICTION_COL,
                                              pos_label=1)])
-    result = Report([ClassificationPreset(probas_threshold=threshold)]).run(
+    result = Report([ClassificationPreset(probas_threshold=threshold)],
+                    tags=[scenario] if scenario else None).run(
         Dataset.from_pandas(df, data_definition=definition), None)
     if html_path is not None:
         html_path.parent.mkdir(parents=True, exist_ok=True)
         result.save_html(str(html_path))
+    if scenario:
+        save_to_dashboard(cfg, result, scenario)
     names = {"Accuracy": "accuracy", "Precision": "precision", "Recall": "recall",
              "F1Score": "f1", "RocAuc": "roc_auc", "LogLoss": "log_loss"}
     out = {}
@@ -433,7 +455,7 @@ def monitor(cfg: dict, scenario: str, use_model: bool = True, log_mlflow: bool =
             "current": round(float((cur[PREDICTION_COL] >= threshold).mean()), 4)}
         if info.get("labels_unseen_by_model") and target in cur and cur[target].nunique() == 2:
             quality_path = html_dir / f"quality_{scenario}.html"
-            out["current_performance"] = run_quality(cur, cfg, quality_path)
+            out["current_performance"] = run_quality(cur, cfg, quality_path, scenario)
             out["quality_report"] = str(quality_path)
             cv = champion_cv_roc_auc(cfg)
             if cv is not None:
@@ -444,7 +466,7 @@ def monitor(cfg: dict, scenario: str, use_model: bool = True, log_mlflow: bool =
                                      "current": round(float(cur[target].mean()), 4)}
 
     html_path = html_dir / f"drift_{scenario}.html"
-    out.update(run_drift(ref, cur, cfg, html_path), status="ok", report=str(html_path))
+    out.update(run_drift(ref, cur, cfg, html_path, scenario), status="ok", report=str(html_path))
     if clean_current is not None:
         # Same period, clean vs corrupted: what the corruption alone changed
         vs = run_drift(clean_current, cur.drop(columns=[PREDICTION_COL], errors="ignore"), cfg)
@@ -487,16 +509,119 @@ def log_to_mlflow(cfg: dict, out: dict, html_path: Path) -> None:
         if out.get("roc_auc_drop") is not None:
             metrics["roc_auc_drop"] = out["roc_auc_drop"]
             metrics["champion_cv_roc_auc"] = out["champion_cv_roc_auc"]
-        for k, v in (out.get("current_performance") or {}).items():
+        for k, v in (out.get("current_performance") or out.get("api_performance") or {}).items():
             metrics[f"current_{k}"] = v
+        if out.get("roc_auc_vs_baseline") is not None:
+            metrics["roc_auc_vs_baseline"] = out["roc_auc_vs_baseline"]
         if "validation" in out:
             metrics["rejected_by_schema"] = out["validation"]["rejected"]
+        elif "rejected" in out:
+            metrics["rejected_by_schema"] = out["rejected"]
         mlflow.log_metrics(metrics)
         mlflow.log_dict({k: v for k, v in out.items() if k != "report"},
                         f"drift_{out['scenario']}.json")
         mlflow.log_artifact(str(html_path))
         if out.get("quality_report"):
             mlflow.log_artifact(out["quality_report"])
+
+
+# --------------------------------------------------------------------------- #
+# Evidently dashboard (a local workspace, served by `evidently ui`)
+# --------------------------------------------------------------------------- #
+API_PROJECT = "Hotel cancellations: deployed API"
+SIM_PROJECT = "Hotel cancellations: drift simulation"
+VALIDATIONS = [("validate_clean", "clean test data"),
+               ("validate_random_values", "random lead_time + adr"),
+               ("validate_swapped", "swapped columns")]
+
+
+def workspace_dir(cfg: dict) -> Path:
+    p = Path(monitoring_config(cfg)["workspace"])
+    return p if p.is_absolute() else resolve_path(cfg, "reports_dir").parent / p
+
+
+def _panels(project_name: str) -> list:
+    from evidently.sdk.models import PanelMetric
+    from evidently.sdk.panels import bar_plot_panel, counter_panel, text_panel
+
+    def drift(column: str, **kw):
+        return PanelMetric(metric="ValueDrift", metric_labels={"column": column}, **kw)
+
+    # Evidently 0.7 draws only the first tagged series of a panel, so: one counter per
+    # scenario (single tag), plus untagged trend bars that show every run in time order.
+    if project_name == API_PROJECT:
+        panels = [text_panel(
+            title="Test data through the deployed API",
+            description="Each counter is the latest run of one scenario. ROC-AUC uses the API's "
+                        "own predictions. Drift scores are Wasserstein distances against the "
+                        "training data: 0.1 or more is drift.")]
+        for tag, label in VALIDATIONS:
+            panels.append(counter_panel(title=f"ROC-AUC: {label}", size="half",
+                                        values=[PanelMetric(legend="ROC-AUC", tags=[tag],
+                                                            metric="RocAuc")]))
+            panels.append(counter_panel(title=f"lead_time drift score: {label}", size="half",
+                                        values=[drift("lead_time", legend="drift score",
+                                                      tags=[tag])]))
+        trend = [("ROC-AUC, every run", PanelMetric(legend="ROC-AUC", metric="RocAuc")),
+                 ("lead_time drift score, every run", drift("lead_time", legend="lead_time")),
+                 ("adr drift score, every run", drift("adr", legend="adr")),
+                 ("Prediction drift score, every run",
+                  drift(PREDICTION_COL, legend="cancel_probability"))]
+    else:
+        panels = [text_panel(
+            title="Drift simulation",
+            description="Offline scenarios in run order: test (control), time, out_of_range, "
+                        "swapped, unseen, dropped, random_values, log.")]
+        trend = [("Share of drifted columns, every run",
+                  PanelMetric(legend="share", metric="DriftedColumnsCount",
+                              metric_labels={"value_type": "share"})),
+                 ("lead_time drift score, every run", drift("lead_time", legend="lead_time")),
+                 ("adr drift score, every run", drift("adr", legend="adr")),
+                 ("market_segment drift score, every run",
+                  drift("market_segment", legend="market_segment"))]
+    panels += [bar_plot_panel(title=t, values=[v], size="half") for t, v in trend]
+    return panels
+
+
+def _workspace(cfg: dict):
+    from evidently.ui.workspace import Workspace
+
+    path = workspace_dir(cfg)
+    path.mkdir(parents=True, exist_ok=True)
+    return Workspace.create(str(path))
+
+
+def _project(ws, name: str):
+    found = ws.search_project(name)
+    if found:
+        return found[0]
+    project = ws.create_project(name)
+    for panel in _panels(name):
+        project.dashboard.add_panel(panel)
+    return project
+
+
+def setup_dashboard(cfg: dict, reset: bool = False) -> Path:
+    """Create the two dashboard projects and their panels (reset: start them afresh)."""
+    ws = _workspace(cfg)
+    for name in (API_PROJECT, SIM_PROJECT):
+        if reset:
+            for p in ws.search_project(name):
+                ws.delete_project(p.id)
+        _project(ws, name)
+    return workspace_dir(cfg)
+
+
+def save_to_dashboard(cfg: dict, snapshot, scenario: str) -> None:
+    """Add one Evidently run to the dashboard. Never breaks monitoring if it fails."""
+    if not monitoring_config(cfg)["dashboard"]:
+        return
+    try:
+        ws = _workspace(cfg)
+        name = API_PROJECT if scenario.startswith("validate") or scenario == "log" else SIM_PROJECT
+        ws.add_run(_project(ws, name).id, snapshot, include_data=False, name=scenario)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not add %s to the dashboard: %s", scenario, e)
 
 
 # --------------------------------------------------------------------------- #
@@ -557,6 +682,31 @@ def write_summary(cfg: dict) -> Path:
             lines.append(f"| {r['scenario']} | {r.get('champion_cv_roc_auc', 'n/a')} | "
                          f"{p['roc_auc']} | {drop_txt} | {p['pr_auc']} | {p['recall']} | "
                          f"{p['precision']} | {p['f1']} |")
+    vals = [json.loads((json_dir / f"{t}.json").read_text())
+            for t, _ in VALIDATIONS if (json_dir / f"{t}.json").exists()]
+    vals += [json.loads(f.read_text()) for f in sorted(json_dir.glob("validate_*.json"))
+             if f.stem not in {t for t, _ in VALIDATIONS}]
+    if vals:
+        lines += ["", "Test data through the deployed API (metrics from the API's own predictions; "
+                  "baseline = the evaluate step's test metrics):", "",
+                  "| Data | Accepted / sent | ROC-AUC (API) | Baseline | vs baseline | PR-AUC "
+                  "| Recall | Drifted features | Changed columns flagged | Served = registered |",
+                  "|---|---|---|---|---|---|---|---|---|---|"]
+        for r in vals:
+            if r.get("status") != "ok":
+                lines.append(f"| {r['current']} | {r['accepted']:,} / {r['sent']:,} | "
+                             f"{r.get('message', '')} | | | | | | | |")
+                continue
+            p, b = r["api_performance"], r.get("baseline") or {}
+            diff = r.get("served_vs_registered_max_diff")
+            served = "n/a" if diff is None else ("yes" if diff < 1e-6 else f"max diff {diff}")
+            flagged = ", ".join(r["changed_columns_flagged"]) or ("none" if r["changed_columns"]
+                                                                   else "n/a")
+            vs = r.get("roc_auc_vs_baseline")
+            lines.append(f"| {r['current']} | {r['accepted']:,} / {r['sent']:,} | {p['roc_auc']} | "
+                         f"{b.get('roc_auc', 'n/a')} | {'n/a' if vs is None else f'{vs:+.4f}'} | "
+                         f"{p['pr_auc']} | {p['recall']} | {r['n_drifted']}/{r['n_columns']} | "
+                         f"{flagged} | {served} |")
     lines += ["", "HTML reports: `reports/monitoring/drift_<scenario>.html` and "
               "`quality_<scenario>.html`. "
               "MLflow filter: `tags.step = 'monitoring'`."]
@@ -606,11 +756,147 @@ def replay(cfg: dict, source: str = "time", n: int = 1000, url: str = "http://lo
 
 
 # --------------------------------------------------------------------------- #
+# Validate: the test set (clean or changed) through the deployed API
+# --------------------------------------------------------------------------- #
+def _post_json(url: str, body: dict) -> tuple[int, dict | None]:
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Cannot reach the API at {url} ({e.reason}). Is it running?") from e
+
+
+def api_predict(url: str, payload: list[dict], batch_size: int = 500
+                ) -> tuple[list[float | None], Counter]:
+    """Send bookings to the API: batches first; a batch rejected with 422 is resent one by one,
+    so each bad booking gets its own 422 and the good ones still get predictions.
+    Returns the API's cancel_probability per booking (None if rejected) and status counts."""
+    url = url.rstrip("/")
+    probs: list[float | None] = [None] * len(payload)
+    codes: Counter = Counter()
+    for i in range(0, len(payload), batch_size):
+        chunk = payload[i:i + batch_size]
+        status, body = _post_json(f"{url}/predict/batch", {"bookings": chunk})
+        if status == 200:
+            for j, pred in enumerate(body["predictions"]):
+                probs[i + j] = pred["cancel_probability"]
+            codes[200] += len(chunk)
+        elif status == 422:
+            for j, booking in enumerate(chunk):
+                s1, b1 = _post_json(f"{url}/predict", booking)
+                codes[s1] += 1
+                if s1 == 200:
+                    probs[i + j] = b1["cancel_probability"]
+        else:
+            raise RuntimeError(f"The API answered {status} at {url}/predict/batch. "
+                               "If 503: no model loaded; run curl -X POST "
+                               f"{url}/model/reload after registering a champion.")
+    return probs, codes
+
+
+def baseline_metrics(cfg: dict) -> dict | None:
+    """The monitoring baseline: the evaluate step's test metrics for the champion."""
+    path = resolve_path(cfg, "metrics_dir") / "model_metrics.json"
+    if not path.exists():
+        return None
+    test = json.loads(path.read_text()).get("test", {})
+    return {k: round(float(test[k]), 4) for k in ("roc_auc", "pr_auc", "recall", "precision", "f1")
+            if k in test}
+
+
+def validate(cfg: dict, corruption: str | None = None, url: str = "http://localhost:8000",
+             n: int | None = None, use_model: bool = True, log_mlflow: bool = True) -> dict:
+    """Send the test set (clean, or with 2+ features changed) through the deployed API.
+
+    Metrics come from the API's own answers and are compared with the baseline. Drift of what
+    the API received is checked against the training data, with the API's predictions as the
+    prediction column and the true outcomes as the target.
+    """
+    from src.api import Booking, bookings_to_frame
+
+    m = monitoring_config(cfg)
+    target, seed = cfg["target"], cfg["project"]["random_seed"]
+    name = f"validate_{corruption}" if corruption else "validate_clean"
+    test = load_processed(resolve_path(cfg, "test"))
+    if n and n < len(test):
+        test = test.sample(n, random_state=seed).reset_index(drop=True)
+    payload = to_api_payload(test)
+    if corruption:
+        payload = corrupt(payload, corruption, m["validate_share"], seed)
+    changed = {"random_values": ["lead_time", "adr"],
+               "swapped": ["lead_time", "adr", "market_segment", "distribution_channel"],
+               "out_of_range": ["lead_time", "adr"]}.get(corruption, [])
+
+    probs, codes = api_predict(url, payload)
+    keep = [i for i, p in enumerate(probs) if p is not None]
+    html_dir, json_dir = monitoring_dirs(cfg)
+    out = {"scenario": name, "reference": "train set",
+           "current": "test set through the API" + (f", {corruption} ({m['validate_share']:.0%})"
+                                                    if corruption else " (unchanged)"),
+           "url": url, "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+           "sent": len(payload), "accepted": len(keep), "rejected": len(payload) - len(keep),
+           "status_codes": {str(k): v for k, v in sorted(codes.items())},
+           "changed_columns": changed}
+    if len(keep) < m["min_rows"]:
+        out.update(status="not_enough_data", reference_rows=0, current_rows=len(keep),
+                   message=f"only {len(keep)} bookings accepted (min_rows = {m['min_rows']})")
+        save_json(out, json_dir / f"{name}.json")
+        return out
+
+    cur = bookings_to_frame([Booking(**payload[i]) for i in keep], cfg)
+    cur[PREDICTION_COL] = [probs[i] for i in keep]
+    cur[target] = test[target].to_numpy()[keep]
+    ref = load_processed(resolve_path(cfg, "train"))
+    out.update(reference_rows=int(len(ref)), current_rows=int(len(cur)))
+
+    quality_path = html_dir / f"quality_{name}.html"
+    out["api_performance"] = run_quality(cur, cfg, quality_path, name)
+    out["quality_report"] = str(quality_path)
+    base = baseline_metrics(cfg)
+    if base:
+        out["baseline"] = base
+        out["roc_auc_vs_baseline"] = round(out["api_performance"]["roc_auc"] - base["roc_auc"], 4)
+        out["matches_baseline"] = abs(out["roc_auc_vs_baseline"]) <= 0.01
+
+    model = load_champion(cfg) if use_model else None
+    if model is not None:
+        ref = ref.assign(**{PREDICTION_COL: score(model, ref, cfg)})
+        # Is the API serving the registered champion? Same bookings, both ways.
+        local = score(model, cur, cfg)
+        out["served_vs_registered_max_diff"] = round(
+            float(np.max(np.abs(local - cur[PREDICTION_COL].to_numpy()))), 6)
+    html_path = html_dir / f"drift_{name}.html"
+    out.update(run_drift(ref, cur, cfg, html_path, name), status="ok", report=str(html_path))
+    out["changed_columns_flagged"] = [c for c in changed if c in out["drifted_columns"]]
+    out["mean_cancel_probability"] = {
+        "reference": round(float(ref[PREDICTION_COL].mean()), 4) if PREDICTION_COL in ref else None,
+        "current": round(float(cur[PREDICTION_COL].mean()), 4)}
+    drop = -(out.get("roc_auc_vs_baseline") or 0.0)
+    out["performance_drop"] = drop >= m["max_roc_auc_drop"] if base else None
+    out["alert"] = bool(out["dataset_drift"] or out["prediction_drift"] or out["target_drift"]
+                        or out["performance_drop"] or out["rejected"] > 0
+                        or out["changed_columns_flagged"])
+    save_json(out, json_dir / f"{name}.json")
+    logger.info("%s: %d/%d accepted, API ROC-AUC %.4f (baseline %s), %d/%d features drifted, "
+                "alert=%s", name, out["accepted"], out["sent"], out["api_performance"]["roc_auc"],
+                base["roc_auc"] if base else "n/a", out["n_drifted"], out["n_columns"],
+                out["alert"])
+    if log_mlflow:
+        log_to_mlflow(cfg, out, html_path)
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Drift monitoring with Evidently.")
-    parser.add_argument("command", nargs="?", default="drift", choices=["drift", "replay"])
+    parser.add_argument("command", nargs="?", default="drift",
+                        choices=["drift", "replay", "validate", "dashboard"])
     parser.add_argument("--scenario", nargs="+", default=["all"], choices=SCENARIOS + ["all"])
     parser.add_argument("--config", default=None)
     parser.add_argument("--no-model", action="store_true", help="features only, no scoring")
@@ -618,14 +904,28 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--source", default="time", choices=["test", "time"],
                         help="replay: which bookings to send")
     parser.add_argument("--corrupt", default=None, choices=CORRUPTIONS,
-                        help="replay: corrupt the bookings first")
-    parser.add_argument("--n", type=int, default=1000, help="replay: number of bookings")
+                        help="replay / validate: corrupt the bookings first")
+    parser.add_argument("--n", type=int, default=None,
+                        help="replay (default 1000) / validate (default: all): number of bookings")
+    parser.add_argument("--reset", action="store_true", help="dashboard: start it afresh")
+    parser.add_argument("--port", type=int, default=8001, help="dashboard: port for evidently ui")
     parser.add_argument("--url", default="http://localhost:8000", help="replay: API address")
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
 
     if args.command == "replay":
-        print(replay(cfg, args.source, args.n, args.url, args.corrupt))
+        print(replay(cfg, args.source, args.n or 1000, args.url, args.corrupt))
+        return
+    if args.command == "validate":
+        validate(cfg, args.corrupt, args.url, args.n, use_model=not args.no_model,
+                 log_mlflow=not args.no_mlflow)
+        print("Summary:", write_summary(cfg))
+        return
+    if args.command == "dashboard":
+        path = setup_dashboard(cfg, reset=args.reset)
+        print(f"Dashboard workspace: {path}\nStart it with:\n"
+              f"  evidently ui --workspace {path} --port {args.port}\n"
+              f"then open http://localhost:{args.port}")
         return
     scenarios = [s for s in SCENARIOS if s != "log"] if "all" in args.scenario \
         else args.scenario

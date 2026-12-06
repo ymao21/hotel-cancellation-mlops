@@ -46,6 +46,7 @@ services:
       HOTEL_PROJECT_ROOT: /opt/airflow/project
       HOTEL_PYTHON: /opt/airflow/ml-venv/bin/python   # the project environment from the image
       MLFLOW_TRACKING_URI: http://mlflow:5000         # log runs + models to the mlflow service
+      HOTEL_API_URL: http://api:8000                  # monitoring DAG: test data through the API
     volumes:
       - ./:/opt/airflow/project
 
