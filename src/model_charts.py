@@ -199,8 +199,71 @@ def importance_chart(imp: pd.DataFrame, repeats: int, path: Path, top: int = 12)
         ps.header(
             fig,
             "Which features the model relies on most",
-            f"How much the test ROC-AUC drops when one feature's values are shuffled "
+            f"How much the validation ROC-AUC drops when one feature's values are shuffled "
             f"(permutation importance, {repeats} repeats). Top {len(shown)} of "
             f"{len(imp)} features.",
+        )
+        return ps.save(fig, path)
+
+
+VALIDATION_LABELS = {
+    "validate_clean": "Clean test set",
+    "validate_random_values": "Random lead time and price",
+    "validate_swapped": "Swapped columns",
+    "validate_out_of_range": "Out-of-range lead time and price",
+    "validate_unseen": "Unseen categories",
+    "validate_dropped": "Dropped fields",
+}
+
+
+def validation_comparison_chart(results: list[dict], path: Path) -> Path:
+    """Steps 7 and 9 side by side: ROC-AUC of the deployed API and drifted features per run.
+
+    `results`: the validate_*.json verdicts of src/monitoring.py (clean first).
+    """
+    rows = [r for r in results if r.get("status") == "ok"]
+    n = len(rows)
+    base = next((r["baseline"]["roc_auc"] for r in rows if r.get("baseline")), None)
+    with ps.style():
+        fig, (ax, ax2) = plt.subplots(1, 2, figsize=(14, 1.9 + 0.75 * n),
+                                      gridspec_kw={"width_ratios": [1.25, 1]})
+        fig.subplots_adjust(left=0.2, right=0.97, top=0.9, bottom=0.04, wspace=0.55)
+        ps.hbar_axes(ax, n, n, (0.5, 1.0))
+        ps.hbar_axes(ax2, n, n, (0, max(r["n_columns"] for r in rows) * 1.25))
+        thick = ps.bar_thickness(ax, n)
+        for i, r in enumerate(rows):
+            clean = r["scenario"] == "validate_clean"
+            color = ps.MID_GRAY if clean else ps.MAROON
+            auc = r["api_performance"]["roc_auc"]
+            ps.rounded_bar(ax, 0.5, auc - 0.5, i, thick, color)
+            ps.value_label(ax, auc, i, f"{auc:.3f}")
+            sub = f"{r['accepted']:,} of {r['sent']:,} accepted by the API"
+            ps.left_label(ax, i, VALIDATION_LABELS.get(r["scenario"], r["scenario"]), sub)
+            ps.rounded_bar(ax2, 0, max(r["n_drifted"], 0.0), i, thick, color)
+            alert = "alert" if r.get("alert") else "no alert"
+            ps.value_label(ax2, r["n_drifted"], i,
+                           f"{r['n_drifted']} of {r['n_columns']} features drifted, {alert}")
+        if base is not None:
+            ax.axvline(base, color=ps.GREYSTONE, lw=1.2, zorder=4)
+        ps.panel_title(ax, "ROC-AUC of the deployed model", align_with=ax.texts)
+        ps.panel_title(ax2, "Data drift found by Evidently")
+        clean = next((r for r in rows if r["scenario"] == "validate_clean"), None)
+        worst = min(rows, key=lambda r: r["api_performance"]["roc_auc"])
+        title = "Test data through the deployed API: clean vs corrupted"
+        if clean and worst is not clean:
+            title = (f"Corrupted test data drops ROC-AUC from "
+                     f"{clean['api_performance']['roc_auc']:.3f} to as low as "
+                     f"{worst['api_performance']['roc_auc']:.3f}"
+                     + (" and raises alerts" if all(r.get("alert") for r in rows
+                                                    if r is not clean) else ""))
+        base_txt = f"Gray line = expected ROC-AUC from the validation set ({base:.3f}). " \
+            if base is not None else ""
+        ps.header(
+            fig, title,
+            f"Every booking of the untouched test set sent through /predict/batch; metrics come "
+            f"from the API's own predictions. {base_txt}Alert = drift, a ROC-AUC drop of 0.05+, "
+            "rejected requests or a changed column flagged.",
+            legend=[Patch(facecolor=ps.MID_GRAY, label="Clean test set (step 7)"),
+                    Patch(facecolor=ps.MAROON, label="Corrupted test set (step 9)")],
         )
         return ps.save(fig, path)

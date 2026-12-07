@@ -134,6 +134,7 @@ def test_health_and_model_info(client):
     info = client.get("/model").json()
     assert info["model_uri"] == "models:/hotel_cancel_model@champion"
     assert info["version"] == "1"
+    assert info["semantic_version"] == "1.0.0"
 
 
 def test_predict_one(client):

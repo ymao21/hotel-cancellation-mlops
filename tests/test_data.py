@@ -69,15 +69,22 @@ def test_clean_drops_parking_leak(raw_df, cfg):
 
 
 def test_pipeline_end_to_end(tmp_project):
-    """validate -> clean -> split -> EDA -> baseline -> AutoML -> train -> evaluate -> register."""
+    """validate -> clean -> split -> EDA -> baseline -> AutoML -> train -> evaluate -> register.
+
+    The test set is moved away right after the split: every later step must still run, which
+    proves the training pipeline never reads it (it is kept for step 7, the deployed API).
+    """
     import mlflow
 
-    from src.pipeline import run_all
+    from src.pipeline import STEPS, run_all
 
     root, cfg_path = tmp_project
-    run_all(cfg_path)
-    assert (root / "data/processed/train.csv").exists()
-    assert (root / "data/processed/test.csv").exists()
+    run_all(cfg_path, ["validate", "clean", "split"])
+    test_csv = root / "data/processed/test.csv"
+    assert (root / "data/processed/train.csv").exists() and test_csv.exists()
+    hidden = test_csv.rename(root / "test_set_locked_away.csv")
+    run_all(cfg_path, [s for s in STEPS if s not in {"validate", "clean", "split"}])
+    hidden.rename(test_csv)
     assert len(list((root / "reports/figures").glob("eda_*.png"))) >= 8
     metrics_dir = root / "reports/metrics"
     baseline = json.loads((metrics_dir / "baseline_metrics.json").read_text())
@@ -87,13 +94,14 @@ def test_pipeline_end_to_end(tmp_project):
     assert automl["best_estimator"] in {"lgbm", "lrl1"}
     assert automl["n_trials"] > 0
     model = json.loads((metrics_dir / "model_metrics.json").read_text())
-    assert model["test"]["roc_auc"] > 0.6
+    assert model["evaluated_on"].startswith("validation")
+    assert model["validation"]["roc_auc"] > 0.6
     for chart in ["automl_leaderboard", "model_roc_curve", "model_feature_importance"]:
         assert (root / f"reports/figures/{chart}.png").exists()
 
     # The registered model loads from the registry alias and returns probabilities.
     reg = json.loads((metrics_dir / "registered_model.json").read_text())
-    assert reg["registered"] and reg["version"] == 1
+    assert reg["registered"] and reg["version"] == 1 and reg["semver"] == "1.0.0"
     mlflow.set_tracking_uri(f"sqlite:///{root / 'mlflow.db'}")
     served = mlflow.pyfunc.load_model(reg["model_uri"])
     features = json.loads((metrics_dir / "final_model.json").read_text())["features"]
@@ -101,6 +109,30 @@ def test_pipeline_end_to_end(tmp_project):
     proba = np.asarray(served.predict(test[features].head(5)))
     assert proba.shape == (5, 2)
     assert np.allclose(proba.sum(axis=1), 1)
+
+
+def test_train_validation_split_holds_out_part_of_train(raw_df, cfg):
+    from src.data import train_validation_split
+
+    df, _ = clean(raw_df, cfg)
+    train, _ = split(df, cfg)
+    fit, valid = train_validation_split(train, cfg)
+    assert len(fit) + len(valid) == len(train)
+    assert abs(len(valid) / len(train) - cfg["split"]["validation_size"]) < 0.01
+    key = lambda d: set(pd.util.hash_pandas_object(d, index=False))  # noqa: E731
+    assert not key(fit) & key(valid)
+
+
+def test_next_semver():
+    from src.evaluate import next_semver
+
+    v1 = {"semver": "1.0.0", "features_hash": "f", "training_hash": "t"}
+    assert next_semver([], "f", "t") == "1.0.0"
+    assert next_semver([v1], "f", "t") == "1.0.1"           # same model registered again
+    assert next_semver([v1], "f", "t2") == "1.1.0"          # retrained / other algorithm
+    assert next_semver([v1], "f2", "t2") == "2.0.0"         # input features changed
+    v2 = {"semver": "1.1.0", "features_hash": "f", "training_hash": "t2"}
+    assert next_semver([v1, v2, {"other": "tag"}], "f", "t3") == "1.2.0"
 
 
 def test_quality_gate():

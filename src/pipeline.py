@@ -86,7 +86,8 @@ def step_evaluate(config_path: str | None = None) -> dict:
     from src.evaluate import evaluate_model
 
     res = evaluate_model(load_config(config_path))
-    return {"test_roc_auc": res["test"]["roc_auc"], "baseline_roc_auc": res["baseline_roc_auc"]}
+    return {"validation_roc_auc": res["validation"]["roc_auc"],
+            "baseline_roc_auc": res["baseline_roc_auc"]}
 
 
 def step_register(config_path: str | None = None) -> dict:

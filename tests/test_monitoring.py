@@ -271,7 +271,8 @@ def test_validate_clean_and_changed_test_data(project, monkeypatch):
     _fake_api(monkeypatch)
     (root / "reports/metrics").mkdir(parents=True, exist_ok=True)
     (root / "reports/metrics/model_metrics.json").write_text(json.dumps(
-        {"test": {"roc_auc": 0.9, "pr_auc": 0.8, "recall": 0.6, "precision": 0.7, "f1": 0.65}}))
+        {"validation": {"roc_auc": 0.9, "pr_auc": 0.8, "recall": 0.6, "precision": 0.7,
+                        "f1": 0.65}}))
 
     clean = validate(pcfg, None, use_model=False, log_mlflow=False)
     assert clean["status"] == "ok" and clean["rejected"] == 0

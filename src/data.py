@@ -204,6 +204,31 @@ def split(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
     return train.reset_index(drop=True), test.reset_index(drop=True)
 
 
+def train_validation_split(train: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Carve a validation set out of TRAIN: (fit rows, validation rows).
+
+    Everything before deployment (baselines, AutoML, the final model, its evaluation and the
+    quality gate) uses only these two parts, so the test set stays untouched until step 7,
+    when it is sent through the deployed API (src/monitoring.py validate). Random split:
+    stratified on the target. Time split: the latest `validation_size` share of train.
+    """
+    s = cfg["split"]
+    size = s.get("validation_size", 0.2)
+    if s.get("method", "random") == "time":
+        ordered = train.sort_values("arrival_date", kind="stable")
+        n_val = max(int(round(len(ordered) * size)), 1)
+        fit, valid = ordered.iloc[:-n_val], ordered.iloc[-n_val:]
+    else:
+        fit, valid = train_test_split(train, test_size=size, stratify=train[cfg["target"]],
+                                      random_state=cfg["project"]["random_seed"])
+    return fit.reset_index(drop=True), valid.reset_index(drop=True)
+
+
+def load_fit_validation(cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """train.csv split into (fit, validation). Never reads the test set."""
+    return train_validation_split(load_processed(resolve_path(cfg, "train")), cfg)
+
+
 def split_summary(train: pd.DataFrame, test: pd.DataFrame, target: str) -> dict:
     return {
         "train_rows": int(len(train)),

@@ -35,6 +35,10 @@ split:
   method: random                # random (stratified) | time
   test_size: 0.2
   time_cutoff: "2017-04-01"     # only used when method == time
+  # Share of TRAIN held out as the validation set. Baselines, AutoML, the final model, its
+  # evaluation and the quality gate only use train (fit part + validation part); the test
+  # set is untouched until step 7, when it goes through the deployed API.
+  validation_size: 0.2
 
 features:
   numeric:

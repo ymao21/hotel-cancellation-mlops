@@ -1,8 +1,12 @@
 """Airflow DAG: the whole hotel cancellation pipeline, from the raw CSV to a registered model.
 
 validate -> clean -> split -> run_eda
-                           -> evaluate_baseline ------------------------------+
-                           -> run_automl_flaml -> train_best_model -> evaluate_on_test -> register
+                           -> evaluate_baseline -------------------------------+
+                           -> run_automl_flaml -> train_best_model -> evaluate_on_validation
+                                                                         -> register
+
+Everything after the split uses only train (a fit part and a validation part). The test set
+is not read by this DAG: it is kept for step 7 (`hotel_monitoring`, validate_api_clean).
 
 Each task runs one step of src/pipeline.py (`python -m src.pipeline --step <name>`) with
 the project's own Python environment, so the ML libraries (FLAML, LightGBM, MLflow, ...)
@@ -54,7 +58,7 @@ with DAG(
     baseline = step("evaluate_baseline", "baseline")
     automl = step("run_automl_flaml", "automl", execution_timeout=timedelta(minutes=30))
     train = step("train_best_model", "train")
-    evaluate = step("evaluate_on_test", "evaluate")
+    evaluate = step("evaluate_on_validation", "evaluate")
     register = step("register_model_mlflow", "register")
 
     validate >> clean >> split >> [eda, baseline, automl]

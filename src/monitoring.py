@@ -688,7 +688,7 @@ def write_summary(cfg: dict) -> Path:
              if f.stem not in {t for t, _ in VALIDATIONS}]
     if vals:
         lines += ["", "Test data through the deployed API (metrics from the API's own predictions; "
-                  "baseline = the evaluate step's test metrics):", "",
+                  "baseline = the evaluate step's validation metrics):", "",
                   "| Data | Accepted / sent | ROC-AUC (API) | Baseline | vs baseline | PR-AUC "
                   "| Recall | Drifted features | Changed columns flagged | Served = registered |",
                   "|---|---|---|---|---|---|---|---|---|---|"]
@@ -707,6 +707,14 @@ def write_summary(cfg: dict) -> Path:
                          f"{b.get('roc_auc', 'n/a')} | {'n/a' if vs is None else f'{vs:+.4f}'} | "
                          f"{p['pr_auc']} | {p['recall']} | {r['n_drifted']}/{r['n_columns']} | "
                          f"{flagged} | {served} |")
+        ok = [r for r in vals if r.get("status") == "ok"]
+        if ok:
+            from src import model_charts  # matplotlib only when there is something to draw
+
+            chart = model_charts.validation_comparison_chart(
+                ok, resolve_path(cfg, "figures_dir") / "monitoring_before_after.png")
+            lines += ["", f"Chart for the slides: `{chart.relative_to(PROJECT_ROOT)}`"
+                      if chart.is_relative_to(PROJECT_ROOT) else f"Chart: `{chart}`"]
     lines += ["", "HTML reports: `reports/monitoring/drift_<scenario>.html` and "
               "`quality_<scenario>.html`. "
               "MLflow filter: `tags.step = 'monitoring'`."]
@@ -799,13 +807,16 @@ def api_predict(url: str, payload: list[dict], batch_size: int = 500
 
 
 def baseline_metrics(cfg: dict) -> dict | None:
-    """The monitoring baseline: the evaluate step's test metrics for the champion."""
+    """The monitoring baseline: the champion's metrics on the validation set (held out from
+    train by the evaluate step). Step 7 checks that the deployed model reaches them on the
+    untouched test set."""
     path = resolve_path(cfg, "metrics_dir") / "model_metrics.json"
     if not path.exists():
         return None
-    test = json.loads(path.read_text()).get("test", {})
-    return {k: round(float(test[k]), 4) for k in ("roc_auc", "pr_auc", "recall", "precision", "f1")
-            if k in test}
+    mm = json.loads(path.read_text())
+    ref = mm.get("validation") or mm.get("test", {})  # "test": files from before the change
+    return {k: round(float(ref[k]), 4) for k in ("roc_auc", "pr_auc", "recall", "precision", "f1")
+            if k in ref}
 
 
 def validate(cfg: dict, corruption: str | None = None, url: str = "http://localhost:8000",
@@ -890,13 +901,54 @@ def validate(cfg: dict, corruption: str | None = None, url: str = "http://localh
     return out
 
 
+def show(cfg: dict, name: str) -> str:
+    """A short, readable verdict of one saved run, e.g. `validate_clean` or `time`."""
+    _, json_dir = monitoring_dirs(cfg)
+    r = json.loads((json_dir / f"{name}.json").read_text())
+    yes = {True: "YES", False: "no", None: "n/a"}
+    lines = [f"{name}: {r['current']} (reference: {r['reference']})"]
+    if "sent" in r:
+        lines.append(f"  bookings sent / accepted / rejected:  {r['sent']:,} / {r['accepted']:,}"
+                     f" / {r['rejected']:,}")
+    if r.get("status") != "ok":
+        return "\n".join([*lines, f"  {r.get('message', r.get('status'))}"])
+    perf, base = r.get("api_performance") or r.get("current_performance"), r.get("baseline")
+    if perf:
+        line = f"  ROC-AUC of the deployed model:        {perf['roc_auc']:.4f}"
+        if base:
+            line += (f"   (baseline from validation {base['roc_auc']:.4f}, change "
+                     f"{r['roc_auc_vs_baseline']:+.4f})")
+        lines.append(line)
+        lines.append(f"  recall / precision / F1:              {perf['recall']:.3f} / "
+                     f"{perf['precision']:.3f} / {perf['f1']:.3f}")
+    diff = r.get("served_vs_registered_max_diff")
+    if diff is not None:
+        lines.append("  API serves the registered champion:   "
+                     + ("yes" if diff < 1e-6 else f"max difference {diff}"))
+    top = ", ".join(r["drifted_columns"][:6]) + (", ..." if r["n_drifted"] > 6 else "")
+    lines.append(f"  drifted features (Evidently):        {r['n_drifted']} of {r['n_columns']}"
+                 + (f" ({top})" if top else ""))
+    lines.append(f"  dataset / prediction / target drift:  {yes[r.get('dataset_drift')]} / "
+                 f"{yes[r.get('prediction_drift')]} / {yes[r.get('target_drift')]}")
+    if r.get("changed_columns"):
+        flagged = ", ".join(r.get("changed_columns_flagged") or []) or "none"
+        lines.append(f"  corrupted columns:                    {', '.join(r['changed_columns'])}"
+                     f"   flagged: {flagged}")
+    lines.append(f"  ALERT:                                {yes[r.get('alert')]}")
+    lines.append(f"  reports: {r.get('report')}"
+                 + (f", {r['quality_report']}" if r.get("quality_report") else ""))
+    return "\n".join(lines)
+
+
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Drift monitoring with Evidently.")
     parser.add_argument("command", nargs="?", default="drift",
-                        choices=["drift", "replay", "validate", "dashboard"])
+                        choices=["drift", "replay", "validate", "dashboard", "show"])
+    parser.add_argument("--name", default="validate_clean",
+                        help="show: which saved run (e.g. validate_clean, validate_swapped, time)")
     parser.add_argument("--scenario", nargs="+", default=["all"], choices=SCENARIOS + ["all"])
     parser.add_argument("--config", default=None)
     parser.add_argument("--no-model", action="store_true", help="features only, no scoring")
@@ -917,9 +969,13 @@ def main(argv: list[str] | None = None) -> None:
         print(replay(cfg, args.source, args.n or 1000, args.url, args.corrupt))
         return
     if args.command == "validate":
-        validate(cfg, args.corrupt, args.url, args.n, use_model=not args.no_model,
-                 log_mlflow=not args.no_mlflow)
+        out = validate(cfg, args.corrupt, args.url, args.n, use_model=not args.no_model,
+                       log_mlflow=not args.no_mlflow)
         print("Summary:", write_summary(cfg))
+        print(show(cfg, out["scenario"]))
+        return
+    if args.command == "show":
+        print(show(cfg, args.name))
         return
     if args.command == "dashboard":
         path = setup_dashboard(cfg, reset=args.reset)

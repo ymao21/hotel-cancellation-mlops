@@ -1,11 +1,12 @@
 """Exploratory data analysis: slide-ready figures + a short summary for the deck.
 
-Run from the project root (after cleaning):
+Run from the project root (after the split):
     python -m src.eda
 Outputs: reports/figures/eda_*.png and reports/eda_summary.md
 
-Charts use the cleaned data, except the missing-value and leakage charts, which
-describe the raw file. Colors and layout come from src/plot_style.py.
+Charts use the training set (data/processed/train.csv), so the test set stays untouched
+until step 7. The missing-value and leakage charts describe the raw file, because they are
+what the cleaning rules are based on. Colors and layout come from src/plot_style.py.
 """
 
 from __future__ import annotations
@@ -153,7 +154,7 @@ def fig_target_balance(df: pd.DataFrame, raw: pd.DataFrame, target: str, out_dir
     ps.header(
         fig,
         f"{ps.pct(rate, 1)} of bookings were canceled",
-        f"Cleaned data, {len(df):,} bookings. The raw file ({len(raw):,} rows, including "
+        f"Training set, {len(df):,} bookings. The raw file ({len(raw):,} rows, including "
         f"duplicates) shows {ps.pct(raw[target].mean(), 1)}.",
         legend=[Patch(facecolor=ps.CANCELED, label="Canceled"),
                 Patch(facecolor=ps.KEPT, label="Not canceled")],
@@ -240,7 +241,7 @@ def fig_countries(df: pd.DataFrame, target: str, out_dir: Path, top: int = 10) -
     ps.header(
         fig,
         f"Cancellation rate for the {len(g)} countries with the most bookings",
-        f"Guest's country, cleaned data. Gray line = average for all bookings "
+        f"Guest's country, training set. Gray line = average for all bookings "
         f"({ps.pct(avg, 1)}).",
     )
     return ps.save(fig, out_dir / "eda_04_top_countries.png")
@@ -352,7 +353,7 @@ def fig_correlation(df: pd.DataFrame, cfg: dict, target: str,
     ps.header(
         fig, "How each numeric feature relates to cancellation",
         "Correlation (r) between each feature and whether the booking was canceled, "
-        "cleaned data.",
+        "training set.",
         legend=[Patch(facecolor=ps.MAROON, label="Higher values: more cancellations"),
                 Patch(facecolor=ps.NAVY, label="Higher values: fewer cancellations")],
         note=note,
@@ -460,7 +461,7 @@ def run_eda(cfg: dict) -> dict:
     out_dir = resolve_path(cfg, "figures_dir")
     out_dir.mkdir(parents=True, exist_ok=True)
     raw = load_raw(resolve_path(cfg, "raw_data"))
-    df = load_processed(resolve_path(cfg, "clean_data"))
+    df = load_processed(resolve_path(cfg, "train"))  # the test set is kept for step 7
     figs: list[Path] = []
 
     with ps.style():
@@ -517,11 +518,12 @@ def write_summary(facts: dict, figs: list[Path], path: Path, top_corr: pd.Series
     lines = [
         "# EDA summary",
         "",
-        "Written by `python -m src.eda`. Cleaned data unless the line says raw.",
+        "Written by `python -m src.eda`. Training set unless the line says raw (the test "
+        "set is kept for step 7).",
         "",
-        f"- Bookings: {facts['n_rows_clean']:,} after cleaning ({facts['n_rows_raw']:,} rows "
-        "in the raw file)",
-        f"- Canceled: {ps.pct(facts['cancel_rate'], 1)} after cleaning "
+        f"- Bookings: {facts['n_rows_clean']:,} in the training set ({facts['n_rows_raw']:,} "
+        "rows in the raw file)",
+        f"- Canceled: {ps.pct(facts['cancel_rate'], 1)} in the training set "
         f"({ps.pct(facts['cancel_rate_raw'], 1)} in the raw file)",
         f"- By hotel: {rates(facts['cancel_rate_by_hotel'])}",
         f"- Median lead time: {facts['median_lead_time_canceled']:.0f} days for canceled "

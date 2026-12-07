@@ -1,11 +1,12 @@
 """AutoML training with FLAML, tracked in MLflow.
 
 Two pipeline steps. Each reads and writes files, so they also run as separate Airflow tasks:
-    run_automl        FLAML compares algorithm families on the TRAIN set
+    run_automl        FLAML compares algorithm families on the fit part of TRAIN
                       (5-fold cross-validation, ROC-AUC) and logs the search to MLflow
     train_best_model  refits the winning algorithm, with its best settings, together with
                       the preprocessing as ONE sklearn pipeline, and logs it to MLflow
-src/evaluate.py then scores the model on the TEST set and registers it.
+src/evaluate.py then scores the model on the VALIDATION part of train and registers it.
+The test set is never read here: it is kept for step 7 (src/monitoring.py validate).
 
 Run from the project root (after the split):
     python -m src.train
@@ -33,7 +34,7 @@ from sklearn.pipeline import Pipeline
 
 from src import model_charts
 from src.config import PROJECT_ROOT, load_config, resolve_path
-from src.data import load_processed, save_json
+from src.data import load_fit_validation, save_json
 from src.features import build_preprocessor, split_xy
 from src.labels import algorithm_name
 
@@ -170,7 +171,7 @@ def run_automl(cfg: dict) -> dict:
     from flaml import AutoML  # slow to import, so only when this step runs
 
     a = cfg["training"]["automl"]
-    train = load_processed(resolve_path(cfg, "train"))
+    train, _ = load_fit_validation(cfg)  # the validation part is kept for evaluate_model
     X, y = split_xy(train, cfg)
     # FLAML gets the same numbers every model will see in production: one-hot
     # categories + scaled numerics from the project preprocessor (fit on TRAIN only).
@@ -249,7 +250,7 @@ def train_best_model(cfg: dict) -> dict:
     """Refit the winning algorithm + preprocessing as one pipeline and log it to MLflow."""
     res = load_json(metrics_file(cfg, AUTOML_RESULTS))
     estimator = joblib.load(metrics_file(cfg, BEST_ESTIMATOR))
-    train = load_processed(resolve_path(cfg, "train"))
+    train, _ = load_fit_validation(cfg)
     X, y = split_xy(train, cfg)
 
     # clone() keeps the hyperparameters FLAML chose and drops the fitted state.

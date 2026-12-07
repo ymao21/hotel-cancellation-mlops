@@ -10,7 +10,8 @@ Run in Docker (with the MLflow server from docker-compose):
 
 Endpoints
     GET  /health          liveness + whether a model is loaded
-    GET  /model           which model version is being served
+    GET  /model           which model version is being served (registry version + semantic
+                          version, e.g. 1.0.0, from the version's `semver` tag)
     POST /predict         one booking  -> cancel probability + yes/no
     POST /predict/batch   up to 1,000 bookings
     POST /model/reload    re-load the champion (e.g. after Airflow registers a new version)
@@ -176,6 +177,7 @@ class ModelService:
         self.threshold = float(cfg["metric"]["threshold"])
         self.model = None
         self.version: str | None = None
+        self.semver: str | None = None
         self.loaded_at: str | None = None
         self.error: str | None = None
         self._lock = threading.Lock()
@@ -192,18 +194,18 @@ class ModelService:
             self.error = f"{type(e).__name__}: {e}"
             logger.warning("Could not load %s from %s: %s", self.model_uri, uri, self.error)
             return
-        version = None
+        version = semver = None
         if self.model_uri.startswith("models:/") and "@" in self.model_uri:
             name, alias = self.model_uri[len("models:/"):].split("@", 1)
             try:
-                version = str(
-                    mlflow.MlflowClient().get_model_version_by_alias(name, alias).version)
+                mv = mlflow.MlflowClient().get_model_version_by_alias(name, alias)
+                version, semver = str(mv.version), (mv.tags or {}).get("semver")
             except Exception:  # noqa: BLE001 - version is only informational
                 pass
         with self._lock:
-            self.model, self.version, self.error = model, version, None
+            self.model, self.version, self.semver, self.error = model, version, semver, None
             self.loaded_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        logger.info("Serving %s (version %s)", self.model_uri, version)
+        logger.info("Serving %s (version %s, v%s)", self.model_uri, version, semver)
 
     def predict(self, bookings: list[Booking]) -> list[Prediction]:
         with self._lock:
@@ -258,6 +260,7 @@ def create_app(cfg: dict | None = None) -> FastAPI:
     @app.get("/model")
     def model_info() -> dict:
         return {"model_uri": service.model_uri, "version": service.version,
+                "semantic_version": service.semver,
                 "loaded": service.model is not None, "loaded_at": service.loaded_at,
                 "threshold": service.threshold, "error": service.error}
 

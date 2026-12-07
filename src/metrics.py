@@ -88,12 +88,13 @@ def save_eval_plots(y_true, y_proba, threshold: float, out_dir: Path, name: str)
           "color": ps.MID_GRAY, "lw": 2.4}],
         out_dir / f"roc_{name}.png",
         f"Baseline: {label}, ROC-AUC {m['roc_auc']:.3f}",
-        "Test set. Baselines set the bar the AutoML model has to beat.",
+        "Validation set (held out from train). Baselines set the bar the AutoML model "
+        "has to beat.",
     )
     cm = model_charts.confusion_chart(
         m, out_dir / f"confusion_{name}.png",
         f"Baseline: {label} at a {threshold:.2f} threshold",
-        f"Test set. It catches {m['recall']:.0%} of cancellations; when it flags a booking it "
-        f"is right {m['precision']:.0%} of the time.",
+        f"Validation set. It catches {m['recall']:.0%} of cancellations; when it flags a "
+        f"booking it is right {m['precision']:.0%} of the time.",
     )
     return [roc, cm]

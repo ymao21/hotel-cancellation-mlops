@@ -4,19 +4,22 @@ Every variant is one MLflow run in the project experiment (`training.experiment_
 tagged `step=experiment`, `experiment=<name>` and `variant=<name>`, so in the MLflow UI
 you can filter with  tags.step = 'experiment' and tags.experiment = 'split'.
 
-Experiments (each cleans the raw data and splits it in memory; nothing in data/processed,
+Experiments (each cleans the raw data, keeps only the bookings of the project's training set
+and splits them into train and a "holdout" in memory; nothing in data/processed,
 reports/metrics/*.json or the Model Registry is touched, so the default pipeline is
-unchanged):
+unchanged). The project's test set is never read: it is kept for step 7, when it goes
+through the deployed API. The holdout plays the role of a test set inside each experiment.
     split       random (stratified) vs time-based split (cutoff `split.time_cutoff`)
     duplicates  keep vs drop duplicate rows (`cleaning.drop_duplicates`)
     budget      AutoML time budget sweep + one FLAML search per algorithm family
     threshold   decision threshold that minimises cost per booking, chosen on a
-                validation split taken from TRAIN (test is only used to report)
+                validation split taken from TRAIN (the holdout is only used to report)
 
 Each run appends to reports/metrics/experiments/<exp>.json, and
 reports/experiments_summary.md is rebuilt from all of them.
 
-Run from the project root (needs data/raw/hotel_bookings.csv):
+Run from the project root (needs data/raw/hotel_bookings.csv and data/processed/train.csv,
+i.e. after `python -m src.pipeline --step validate --step clean --step split`):
     python -m src.experiments --exp split
     python -m src.experiments --exp budget --budgets 60 300 900
     python -m src.experiments --exp threshold --time-budget 120
@@ -37,7 +40,7 @@ import pandas as pd
 from sklearn.model_selection import train_test_split
 
 from src.config import load_config, resolve_path
-from src.data import clean, load_raw, save_json, split
+from src.data import clean, load_processed, load_raw, save_json, split
 from src.features import build_preprocessor, split_xy
 from src.labels import algorithm_name
 from src.metrics import best_f1_threshold, compute_metrics
@@ -49,7 +52,7 @@ EXPERIMENTS = ("split", "duplicates", "budget", "threshold")
 DEFAULT_BUDGETS = (60, 300, 900)
 DEFAULT_FAMILIES = ("lrl1", "rf", "xgboost", "lgbm")
 THRESHOLD_GRID = np.round(np.arange(0.05, 0.951, 0.01), 2)
-TEST_KEYS = ("roc_auc", "pr_auc", "f1", "precision", "recall", "accuracy", "cost_per_booking")
+HOLDOUT_KEYS = ("roc_auc", "pr_auc", "f1", "precision", "recall", "accuracy", "cost_per_booking")
 
 
 # --------------------------------------------------------------------------- #
@@ -63,23 +66,45 @@ def variant_config(cfg: dict, **overrides: dict) -> dict:
     return out
 
 
+def training_bookings_only(clean_df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """The rows of `clean_df` whose booking is in the project's training set (train.csv).
+
+    Every variant re-cleans the raw file, which also holds the test bookings. Matching on all
+    cleaned columns keeps only training bookings (every copy of one when duplicates are kept),
+    so no experiment ever sees a test booking.
+    """
+    train = load_processed(resolve_path(cfg, "train"))
+    cols = [c for c in train.columns if c in clean_df.columns]
+
+    def key(d: pd.DataFrame) -> pd.Series:
+        return pd.util.hash_pandas_object(d[cols].astype(str), index=False)
+
+    return clean_df[key(clean_df).isin(set(key(train))).to_numpy()].reset_index(drop=True)
+
+
 def prepare_data(cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    """raw -> clean -> split, all in memory. Returns (train, test, info)."""
+    """raw -> clean -> training bookings only -> split, all in memory.
+
+    Returns (train, holdout, info). The holdout is split off the training bookings with the
+    variant's split method (random or time), so it plays the role of a test set without
+    touching the real one.
+    """
     clean_df, report = clean(load_raw(resolve_path(cfg, "raw_data")), cfg)
-    train, test = split(clean_df, cfg)
-    info = {"rows_clean": report["rows_clean"], "train_rows": len(train),
-            "test_rows": len(test),
+    clean_df = training_bookings_only(clean_df, cfg)
+    train, holdout = split(clean_df, cfg)
+    info = {"rows_clean": report["rows_clean"], "rows_training_bookings": len(clean_df),
+            "train_rows": len(train), "holdout_rows": len(holdout),
             "train_cancel_rate": round(float(train[cfg["target"]].mean()), 4),
-            "test_cancel_rate": round(float(test[cfg["target"]].mean()), 4)}
-    return train, test, info
+            "holdout_cancel_rate": round(float(holdout[cfg["target"]].mean()), 4)}
+    return train, holdout, info
 
 
-def feature_overlap(train: pd.DataFrame, test: pd.DataFrame, cfg: dict) -> np.ndarray:
-    """True for test rows whose model inputs appear exactly in train (seen before)."""
+def feature_overlap(train: pd.DataFrame, holdout: pd.DataFrame, cfg: dict) -> np.ndarray:
+    """True for holdout rows whose model inputs appear exactly in train (seen before)."""
     X_train, _ = split_xy(train, cfg)
-    X_test, _ = split_xy(test, cfg)
+    X_hold, _ = split_xy(holdout, cfg)
     seen = set(pd.util.hash_pandas_object(X_train, index=False))
-    return pd.util.hash_pandas_object(X_test, index=False).isin(seen).to_numpy()
+    return pd.util.hash_pandas_object(X_hold, index=False).isin(seen).to_numpy()
 
 
 def fit_automl(cfg: dict, train: pd.DataFrame, budget: float, estimators: list[str]) -> dict:
@@ -160,11 +185,11 @@ def log_run(cfg: dict, experiment: str, variant: str, params: dict, metrics: dic
     return run.info.run_id
 
 
-def _row(variant: str, fit: dict, test_m: dict, info: dict, **more) -> dict:
+def _row(variant: str, fit: dict, hold_m: dict, info: dict, **more) -> dict:
     return {"variant": variant, "best_estimator": fit["best_estimator"],
             "cv_roc_auc": fit["cv_roc_auc"], "n_trials": fit["n_trials"],
             "search_seconds": fit["search_seconds"], **info,
-            **{f"test_{k}": round(test_m[k], 4) for k in TEST_KEYS}, **more}
+            **{f"holdout_{k}": round(hold_m[k], 4) for k in HOLDOUT_KEYS}, **more}
 
 
 def _budget(cfg: dict, budget: float | None) -> float:
@@ -190,17 +215,17 @@ def exp_split(cfg: dict, budget: float | None = None) -> list[dict]:
     estimators = cfg["training"]["automl"]["estimators"]
     for method in ("random", "time"):
         vcfg = variant_config(cfg, split={"method": method})
-        train, test, info = prepare_data(vcfg)
+        train, holdout, info = prepare_data(vcfg)
         fit = fit_automl(vcfg, train, budget, estimators)
-        y, proba = predict(fit, test, vcfg)
+        y, proba = predict(fit, holdout, vcfg)
         m = score(y, proba, vcfg)
         row = _row(method, fit, m, info,
-                   cv_test_gap=round(fit["cv_roc_auc"] - m["roc_auc"], 4),
+                   cv_holdout_gap=round(fit["cv_roc_auc"] - m["roc_auc"], 4),
                    cutoff=vcfg["split"]["time_cutoff"] if method == "time" else "")
         row["run_id"] = log_run(
             vcfg, "split", method,
             {"split_method": method, "time_cutoff": vcfg["split"]["time_cutoff"],
-             "test_size": vcfg["split"]["test_size"], "time_budget_s": budget,
+             "holdout_size": vcfg["split"]["test_size"], "time_budget_s": budget,
              "estimators": ",".join(estimators)},
             _metrics_for_mlflow(row), group)
         rows.append(row)
@@ -208,21 +233,21 @@ def exp_split(cfg: dict, budget: float | None = None) -> list[dict]:
 
 
 def exp_duplicates(cfg: dict, budget: float | None = None) -> list[dict]:
-    """Keep vs drop duplicate rows. Also scores the test rows the model has NOT seen
-    in train, so the inflation from duplicates leaking into test is visible."""
+    """Keep vs drop duplicate rows. Also scores the holdout rows the model has NOT seen
+    in train, so the inflation from duplicates leaking into the holdout is visible."""
     budget, group, rows = _budget(cfg, budget), _group(), []
     estimators = cfg["training"]["automl"]["estimators"]
     for drop in (True, False):
         variant = "drop" if drop else "keep"
         vcfg = variant_config(cfg, cleaning={"drop_duplicates": drop})
-        train, test, info = prepare_data(vcfg)
+        train, holdout, info = prepare_data(vcfg)
         fit = fit_automl(vcfg, train, budget, estimators)
-        y, proba = predict(fit, test, vcfg)
+        y, proba = predict(fit, holdout, vcfg)
         m = score(y, proba, vcfg)
-        y, seen = np.asarray(y), feature_overlap(train, test, vcfg)
+        y, seen = np.asarray(y), feature_overlap(train, holdout, vcfg)
         row = _row(variant, fit, m, info,
-                   test_seen_in_train_rate=round(float(seen.mean()), 4),
-                   test_roc_auc_unseen=_safe_auc(y[~seen], proba[~seen]))
+                   holdout_seen_in_train_rate=round(float(seen.mean()), 4),
+                   holdout_roc_auc_unseen=_safe_auc(y[~seen], proba[~seen]))
         row["run_id"] = log_run(
             vcfg, "duplicates", variant,
             {"drop_duplicates": drop, "split_method": vcfg["split"]["method"],
@@ -236,14 +261,14 @@ def exp_budget(cfg: dict, budgets=DEFAULT_BUDGETS, families=DEFAULT_FAMILIES,
                family_budget: float | None = None) -> list[dict]:
     """Time budget sweep (all families) + one search per family at a fixed budget."""
     group, rows = _group(), []
-    train, test, info = prepare_data(cfg)
+    train, holdout, info = prepare_data(cfg)
     all_est = list(cfg["training"]["automl"]["estimators"])
     plan = [("budget_sweep", f"{b:g}s", float(b), all_est) for b in budgets]
     fb = _budget(cfg, family_budget)
     plan += [("estimator_family", est, float(fb), [est]) for est in families]
     for experiment, variant, budget, estimators in plan:
         fit = fit_automl(cfg, train, budget, estimators)
-        y, proba = predict(fit, test, cfg)
+        y, proba = predict(fit, holdout, cfg)
         m = score(y, proba, cfg)
         row = _row(variant, fit, m, info, experiment=experiment, time_budget_s=budget,
                    estimators=",".join(estimators))
@@ -257,7 +282,7 @@ def exp_budget(cfg: dict, budgets=DEFAULT_BUDGETS, families=DEFAULT_FAMILIES,
 
 
 def exp_threshold(cfg: dict, budget: float | None = None, val_size: float = 0.2) -> list[dict]:
-    """Pick the threshold on a validation split carved out of TRAIN, report it on test.
+    """Pick the threshold on a validation split carved out of TRAIN, report it on the holdout.
 
     The model is fit on the remaining train rows only, so validation is truly held out.
     Variants: the config threshold, the cost-minimising threshold, the F1-maximising one.
@@ -265,12 +290,12 @@ def exp_threshold(cfg: dict, budget: float | None = None, val_size: float = 0.2)
     budget, group = _budget(cfg, budget), _group()
     m_cfg = cfg["metric"]
     cost_fn, cost_fp = m_cfg["cost_false_negative"], m_cfg["cost_false_positive"]
-    train, test, info = prepare_data(cfg)
+    train, holdout, info = prepare_data(cfg)
     fit_df, val_df = train_test_split(train, test_size=val_size, stratify=train[cfg["target"]],
                                       random_state=cfg["project"]["random_seed"])
     fit = fit_automl(cfg, fit_df, budget, cfg["training"]["automl"]["estimators"])
     y_val, p_val = predict(fit, val_df, cfg)
-    y_test, p_test = predict(fit, test, cfg)
+    y_hold, p_hold = predict(fit, holdout, cfg)
     info = {**info, "fit_rows": len(fit_df), "val_rows": len(val_df)}
 
     curve = cost_curve(y_val, p_val, cost_fn, cost_fp)
@@ -281,8 +306,8 @@ def exp_threshold(cfg: dict, budget: float | None = None, val_size: float = 0.2)
     }
     rows = []
     for variant, t in thresholds.items():
-        val_m, test_m = score(y_val, p_val, cfg, t), score(y_test, p_test, cfg, t)
-        row = _row(variant, fit, test_m, info, threshold=round(t, 2),
+        val_m, hold_m = score(y_val, p_val, cfg, t), score(y_hold, p_hold, cfg, t)
+        row = _row(variant, fit, hold_m, info, threshold=round(t, 2),
                    val_cost_per_booking=round(val_m["cost_per_booking"], 4),
                    val_f1=round(val_m["f1"], 4))
         row["run_id"] = log_run(
@@ -334,21 +359,21 @@ SECTIONS = {
     "split": (
         "Random vs time-based split",
         "Same cleaning and AutoML budget. The random split mixes future bookings into "
-        "train, so the gap between the two test ROC-AUCs is how much it overstates "
+        "train, so the gap between the two holdout ROC-AUCs is how much it overstates "
         "performance on bookings that arrive later.",
-        [("Split", "variant"), ("Train rows", "train_rows"), ("Test rows", "test_rows"),
+        [("Split", "variant"), ("Train rows", "train_rows"), ("Holdout rows", "holdout_rows"),
          ("Best model", "best_estimator"), ("CV ROC-AUC", "cv_roc_auc"),
-         ("Test ROC-AUC", "test_roc_auc"), ("CV - test", "cv_test_gap"),
-         ("Test F1", "test_f1"), ("Cost / booking", "test_cost_per_booking")],
+         ("Holdout ROC-AUC", "holdout_roc_auc"), ("CV - holdout", "cv_holdout_gap"),
+         ("Holdout F1", "holdout_f1"), ("Cost / booking", "holdout_cost_per_booking")],
     ),
     "duplicates": (
         "Keeping vs dropping duplicates",
-        "\"Seen in train\" is the share of test rows whose model inputs also appear in "
+        "\"Seen in train\" is the share of holdout rows whose model inputs also appear in "
         "train. \"Unseen ROC-AUC\" scores only the other rows, i.e. the honest number.",
         [("Duplicates", "variant"), ("Clean rows", "rows_clean"), ("Best model", "best_estimator"),
-         ("CV ROC-AUC", "cv_roc_auc"), ("Test ROC-AUC", "test_roc_auc"),
-         ("Test seen in train", "test_seen_in_train_rate"),
-         ("Unseen ROC-AUC", "test_roc_auc_unseen"), ("Test F1", "test_f1")],
+         ("CV ROC-AUC", "cv_roc_auc"), ("Holdout ROC-AUC", "holdout_roc_auc"),
+         ("Holdout seen in train", "holdout_seen_in_train_rate"),
+         ("Unseen ROC-AUC", "holdout_roc_auc_unseen"), ("Holdout F1", "holdout_f1")],
     ),
     "budget": (
         "AutoML time budget and algorithm families",
@@ -357,16 +382,17 @@ SECTIONS = {
         [("Experiment", "experiment"), ("Variant", "variant"), ("Budget (s)", "time_budget_s"),
          ("Best model", "best_estimator"), ("Trials", "n_trials"),
          ("Search (s)", "search_seconds"), ("CV ROC-AUC", "cv_roc_auc"),
-         ("Test ROC-AUC", "test_roc_auc"), ("Test F1", "test_f1")],
+         ("Holdout ROC-AUC", "holdout_roc_auc"), ("Holdout F1", "holdout_f1")],
     ),
     "threshold": (
         "Decision threshold on the cost metric",
         "Thresholds are chosen on a validation split taken from train (the model is fit on "
-        "the rest of train). The test columns only report the result.",
+        "the rest of train). The holdout columns only report the result.",
         [("Variant", "variant"), ("Threshold", "threshold"),
          ("Val cost / booking", "val_cost_per_booking"),
-         ("Test cost / booking", "test_cost_per_booking"), ("Test precision", "test_precision"),
-         ("Test recall", "test_recall"), ("Test F1", "test_f1")],
+         ("Holdout cost / booking", "holdout_cost_per_booking"),
+         ("Holdout precision", "holdout_precision"),
+         ("Holdout recall", "holdout_recall"), ("Holdout F1", "holdout_f1")],
     ),
 }
 
@@ -379,7 +405,9 @@ def write_summary(cfg: dict) -> Path:
              f"`{cfg['training']['experiment_name']}` experiment tagged `step=experiment` "
              "(filter: `tags.step = 'experiment'`).", "",
              f"Cost per booking uses FN = {m['cost_false_negative']}, "
-             f"FP = {m['cost_false_positive']} (`metric` in the config).", ""]
+             f"FP = {m['cost_false_positive']} (`metric` in the config). Every experiment "
+             "uses only the training bookings; its holdout is carved out of them, and the "
+             "project's test set is never read.", ""]
     found = False
     for exp in EXPERIMENTS:
         path = results_dir(cfg) / f"{exp}.json"
@@ -396,10 +424,10 @@ def write_summary(cfg: dict) -> Path:
         lines += _table(rows, cols) + [""]
         if exp == "split" and len(rows) == 2:
             r, t = rows[0], rows[1]
-            gap = r["test_roc_auc"] - t["test_roc_auc"]
+            gap = r["holdout_roc_auc"] - t["holdout_roc_auc"]
             verb = "overstates" if gap > 0 else "does not overstate"
-            lines += [f"- The random split {verb} test ROC-AUC: {r['test_roc_auc']:.4f} vs "
-                      f"{t['test_roc_auc']:.4f} ({gap:+.4f}) when training on bookings "
+            lines += [f"- The random split {verb} holdout ROC-AUC: {r['holdout_roc_auc']:.4f} vs "
+                      f"{t['holdout_roc_auc']:.4f} ({gap:+.4f}) when training on bookings "
                       f"before {t.get('cutoff')} and testing on the ones after.", ""]
         if exp == "threshold":
             fn, fp = m["cost_false_negative"], m["cost_false_positive"]

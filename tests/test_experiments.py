@@ -15,8 +15,15 @@ BUDGET = 3  # seconds per FLAML search
 
 @pytest.fixture
 def exp_cfg(tmp_project):
+    """Synthetic project after the split, with the test set moved away: experiments only
+    use the training bookings, so they must run without it."""
+    from src.pipeline import run_all
+
     root, cfg_path = tmp_project
-    return root, load_config(cfg_path)
+    run_all(cfg_path, ["validate", "clean", "split"])
+    cfg = load_config(cfg_path)
+    resolve_path(cfg, "test").unlink()
+    return root, cfg
 
 
 def _runs(root, experiment: str) -> pd.DataFrame:
@@ -65,17 +72,17 @@ def test_split_experiment_logs_runs_and_summary(exp_cfg):
     assert [r["variant"] for r in rows] == ["random", "time"]
     time_row = rows[1]
     assert time_row["cutoff"] == cfg["split"]["time_cutoff"]
-    assert 0 < time_row["test_roc_auc"] <= 1
+    assert 0 < time_row["holdout_roc_auc"] <= 1
 
     runs = _runs(root, "split")
     assert set(runs["tags.variant"]) == {"random", "time"}
-    assert "metrics.test_roc_auc" in runs
+    assert "metrics.holdout_roc_auc" in runs
 
     summary = (root / "reports/experiments_summary.md").read_text()
     assert "Random vs time-based split" in summary
-    assert "test ROC-AUC:" in summary  # the random-vs-time comparison line
-    # The default pipeline outputs are untouched.
-    assert not resolve_path(cfg, "train").exists()
+    assert "holdout ROC-AUC:" in summary  # the random-vs-time comparison line
+    # The default pipeline outputs are untouched, and the test set was never needed.
+    assert not resolve_path(cfg, "test").exists()
     assert not (root / "reports/metrics/automl_results.json").exists()
 
 
@@ -83,7 +90,7 @@ def test_duplicates_experiment(exp_cfg):
     root, cfg = exp_cfg
     rows = {r["variant"]: r for r in ex.run_experiment(cfg, "duplicates", time_budget=BUDGET)}
     assert rows["keep"]["rows_clean"] > rows["drop"]["rows_clean"]
-    assert rows["keep"]["test_seen_in_train_rate"] >= rows["drop"]["test_seen_in_train_rate"]
+    assert rows["keep"]["holdout_seen_in_train_rate"] >= rows["drop"]["holdout_seen_in_train_rate"]
     assert set(_runs(root, "duplicates")["tags.variant"]) == {"keep", "drop"}
 
 
@@ -96,7 +103,7 @@ def test_budget_experiment(exp_cfg):
     assert len(_runs(root, "estimator_family")) == 1
 
 
-def test_threshold_experiment_uses_validation_not_test(exp_cfg, monkeypatch):
+def test_threshold_experiment_uses_validation_not_holdout(exp_cfg, monkeypatch):
     root, cfg = exp_cfg
     seen_sizes = []
     real = ex.best_cost_threshold
@@ -110,7 +117,7 @@ def test_threshold_experiment_uses_validation_not_test(exp_cfg, monkeypatch):
     assert set(rows) == {"config", "cost_tuned", "f1_tuned"}
     # The threshold was picked on the validation rows, not on test.
     assert seen_sizes == [rows["cost_tuned"]["val_rows"]]
-    assert rows["cost_tuned"]["val_rows"] != rows["cost_tuned"]["test_rows"]
+    assert rows["cost_tuned"]["val_rows"] != rows["cost_tuned"]["holdout_rows"]
     # On validation, the tuned threshold is never worse than the default.
     assert rows["cost_tuned"]["val_cost_per_booking"] <= rows["config"]["val_cost_per_booking"]
     assert len(_runs(root, "threshold")) == 3
